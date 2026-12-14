@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 pub mod memory;
+pub mod uniform;
 
 use memory::{Allocation, GpuMemory, MemoryError};
 
@@ -29,6 +30,8 @@ pub enum Format {
     Rgba16Float,
     /// 32-bit float depth.
     Depth32Float,
+    /// 24-bit unsigned normalised depth with 8-bit stencil.
+    Depth24UnormStencil8,
 }
 
 impl Format {
@@ -39,14 +42,20 @@ impl Format {
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
             | Format::Bgra8UnormSrgb
-            | Format::Depth32Float => 4,
+            | Format::Depth32Float
+            | Format::Depth24UnormStencil8 => 4,
             Format::Rgba16Float => 8,
         }
     }
 
     /// Returns `true` for depth formats.
     pub const fn is_depth(self) -> bool {
-        matches!(self, Format::Depth32Float)
+        matches!(self, Format::Depth32Float | Format::Depth24UnormStencil8)
+    }
+
+    /// Returns `true` if the format carries a stencil component.
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Format::Depth24UnormStencil8)
     }
 }
 
