@@ -377,6 +377,9 @@ mod verification {
     #[kani::unwind(4)]
     fn allocations_never_overlap() {
         let mut arena = HostArena::new(64);
+        // Reserve both slots up front. Without this the solver must also model
+        // the list reallocating, and runs out of memory or time.
+        arena.ranges.live.reserve(2);
         let size_a: u64 = kani::any();
         let size_b: u64 = kani::any();
         let align_exp: u32 = kani::any();
