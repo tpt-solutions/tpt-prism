@@ -1,0 +1,22 @@
+# Copyright (c) 2026 TPT Solutions
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "tpt-prism"
+description = "tpt-prism: a zero-build-script, formally-contracted GPU rasterization substrate (umbrella crate)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }
+tpt-prism-image = { path = "../tpt-prism-image", version = "0.1.0" }
+tpt-prism-surface = { path = "../tpt-prism-surface", version = "0.1.0" }
+tpt-prism-pipeline = { path = "../tpt-prism-pipeline", version = "0.1.0" }
+tpt-prism-command = { path = "../tpt-prism-command", version = "0.1.0" }
+
+[lints]
+workspace = true

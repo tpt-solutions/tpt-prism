@@ -12,26 +12,28 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - **Platforms:** Windows, Linux (X11 and Wayland) and macOS. Prism accepts raw window handles and never creates windows itself.
 - **Memory:** `tpt-matrix` is not built yet. Prism ships a minimal allocator behind a `GpuMemory` trait. `tpt-matrix` implements the trait later.
 - **Verification:** Kani, run in CI as dev tooling.
+- **Publish order (decided):** `tpt-prism-contracts`, `tpt-prism-image`, `tpt-prism-surface`, `tpt-prism-pipeline`, `tpt-prism-command`, then `tpt-prism`. This follows the dependency graph. Nothing has been published.
+- **Deny list:** cargo-deny 0.20 removed `licenses.deny`. GPL, AGPL, LGPL and MPL are denied by omission, because they are not in `allow`.
 
 ---
 
 ## Phase 0: Project Foundation
 
-- [ ] Create Cargo workspace with the five member crates and the `tpt-prism` umbrella crate
-- [ ] Set `license = "MIT OR Apache-2.0"` and copyright TPT Solutions in every `Cargo.toml`
-- [ ] Add `LICENSE-MIT` and `LICENSE-APACHE` at the repo root
-- [ ] Add SPDX header `MIT OR Apache-2.0` to every source file
-- [ ] Write `deny.toml`: allow MIT, Apache-2.0, Unicode-3.0, BSD-2/3-Clause, ISC, Zlib. Deny GPL, AGPL, LGPL, MPL
-- [ ] Add a `deny.toml` rule or CI check that rejects Apache-only crates (every dependency must offer MIT or be permissive)
-- [ ] Add a CI check that fails if any `build.rs` file exists
-- [ ] Add a CI check that fails if `bindgen` or `naga` appears in the dependency tree
-- [ ] Pin the Rust toolchain (`rust-toolchain.toml`)
-- [ ] Set up CI: `cargo build`, `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo deny check` on Windows, Linux and macOS
-- [ ] Install and configure Kani; add a CI job that runs proof harnesses
-- [ ] Document the local bindgen workflow: generate FFI on a dev machine, commit the output `.rs` files, delete any `build.rs`
-- [ ] Document the offline shader workflow: `glslangValidator` (SPIR-V), `dxc` (DXIL), MSL compiler (Metal)
-- [ ] Write `README.md`: purpose, non-goals, licence, and the v1.0 scope list from spec section 4
-- [ ] Write `CONTRIBUTING.md` with the dependency policy and the contract style guide
+- [x] Create Cargo workspace with the five member crates and the `tpt-prism` umbrella crate
+- [x] Set `license = "MIT OR Apache-2.0"` and copyright TPT Solutions in every `Cargo.toml`
+- [x] Add `LICENSE-MIT` and `LICENSE-APACHE` at the repo root
+- [x] Add SPDX header `MIT OR Apache-2.0` to every source file
+- [x] Write `deny.toml`: allow MIT, Apache-2.0, Unicode-3.0, BSD-2/3-Clause, ISC, Zlib. Deny GPL, AGPL, LGPL, MPL (denied by omission, see Decisions)
+- [x] Add a `deny.toml` rule or CI check that rejects Apache-only crates (every dependency must offer MIT or be permissive) — `scripts/check-policy.sh`, run in CI
+- [x] Add a CI check that fails if any `build.rs` file exists — `scripts/check-policy.sh`
+- [x] Add a CI check that fails if `bindgen` or `naga` appears in the dependency tree — `scripts/check-policy.sh`
+- [x] Pin the Rust toolchain (`rust-toolchain.toml`)
+- [x] Set up CI: `cargo build`, `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo deny check` on Windows, Linux and macOS (`.github/workflows/ci.yml` written; not yet run on GitHub runners)
+- [x] Install and configure Kani; add a CI job that runs proof harnesses (configured in CI; Kani does not run on Windows, so it has not been run locally)
+- [x] Document the local bindgen workflow: generate FFI on a dev machine, commit the output `.rs` files, delete any `build.rs` (`CONTRIBUTING.md`)
+- [x] Document the offline shader workflow: `glslangValidator` (SPIR-V), `dxc` (DXIL), MSL compiler (Metal) (`CONTRIBUTING.md`)
+- [x] Write `README.md`: purpose, non-goals, licence, and the v1.0 scope list from spec section 4
+- [x] Write `CONTRIBUTING.md` with the dependency policy and the contract style guide
 
 ---
 
@@ -44,21 +46,21 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [ ] Confirm `cargo build` works with no C toolchain installed on each platform
 
 **Memory (spec 3.5, interim)**
-- [ ] Define the `GpuMemory` trait (allocate, free, map, bounds info)
-- [ ] Implement a minimal built-in allocator behind `GpuMemory`
-- [ ] Add `requires` and `ensures` contracts on allocator methods as `debug_assert!`
+- [x] Define the `GpuMemory` trait (allocate, free, map, bounds info)
+- [x] Implement a minimal built-in allocator behind `GpuMemory` (`HostArena`, host-side)
+- [x] Add `requires` and `ensures` contracts on allocator methods as `debug_assert!`
 
 **Core types (spec 3.1, 2.4.1)**
-- [ ] Define raw window and display handle input (`raw-window-handle`, checked for MIT or permissive licence)
+- [ ] Define raw window and display handle input (`raw-window-handle`, checked for MIT or permissive licence) (own `WindowHandle` enum defined instead; `raw-window-handle` not adopted yet)
 - [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12
-- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`)
-- [ ] Implement `Swapchain` creation and recreation
-- [ ] Implement `PresentMode`: `VSync`, `Immediate`, `Mailbox`
-- [ ] Define type-state lifecycle: `Acquired` → `Rendered` → `Presented`
-- [ ] Implement `Swapchain::acquire_next_image()` returning `ImageIndex`
-- [ ] Add a contract that `ImageIndex` is within the swapchain image count
-- [ ] Implement `Swapchain::present()`
-- [ ] Confirm no hidden frame pacing or automatic resize logic (spec 2.5)
+- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (handle validation done; platform creation pending)
+- [ ] Implement `Swapchain` creation and recreation (backend-agnostic layer done over `SwapchainBackend`; platform backends pending)
+- [x] Implement `PresentMode`: `VSync`, `Immediate`, `Mailbox`
+- [x] Define type-state lifecycle: `Acquired` → `Rendered` → `Presented`
+- [x] Implement `Swapchain::acquire_next_image()` returning `ImageIndex`
+- [x] Add a contract that `ImageIndex` is within the swapchain image count
+- [x] Implement `Swapchain::present()` (on `Frame<Rendered>`)
+- [x] Confirm no hidden frame pacing or automatic resize logic (spec 2.5)
 
 **Milestone**
 - [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS
@@ -68,35 +70,35 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 2: Pipeline & Command Recording (Weeks 5-8)
 
 **Render passes (spec 3.2)**
-- [ ] Implement `RenderPass` with attachment descriptions and subpass dependencies
-- [ ] Implement `Framebuffer` binding `ImageView`s to a `RenderPass`
-- [ ] Explicitly exclude `VK_KHR_dynamic_rendering` (spec 4)
+- [x] Implement `RenderPass` with attachment descriptions and subpass dependencies
+- [x] Implement `Framebuffer` binding `ImageView`s to a `RenderPass`
+- [x] Explicitly exclude `VK_KHR_dynamic_rendering` (spec 4)
 
 **Shader pipeline (spec 2.3)**
-- [ ] Write a build script or documented command that compiles shaders offline to SPIR-V, MSL and DXIL
+- [x] Write a build script or documented command that compiles shaders offline to SPIR-V, MSL and DXIL (documented in `CONTRIBUTING.md`; no shaders written yet)
 - [ ] Commit compiled shader binaries to the repo
-- [ ] Embed shader bytes with `include_bytes!`
-- [ ] Verify the shader pipeline adds no runtime compiler dependency
+- [ ] Embed shader bytes with `include_bytes!` (the `Shader` type takes `&'static [u8]`; no shader is embedded yet)
+- [x] Verify the shader pipeline adds no runtime compiler dependency (`scripts/check-policy.sh` rejects `naga`)
 
 **Graphics pipeline (spec 2.4.1, 3.2)**
-- [ ] Implement `GraphicsPipeline` bundling vertex input, rasterization, depth/stencil (stub), and colour blend state
-- [ ] Bind `GraphicsPipeline` to a specific `RenderPass` at creation (type-state)
-- [ ] Support standard alpha blending (SourceOver) only (spec 4)
-- [ ] Make viewport and scissor explicit on the pipeline (spec 2.5)
+- [x] Implement `GraphicsPipeline` bundling vertex input, rasterization, depth/stencil (stub), and colour blend state
+- [x] Bind `GraphicsPipeline` to a specific `RenderPass` at creation (type-state)
+- [x] Support standard alpha blending (SourceOver) only (spec 4)
+- [x] Make viewport and scissor explicit on the pipeline (spec 2.5)
 
 **Command recording (spec 3.3, 2.4.1)**
-- [ ] Implement `CommandEncoder<State>` with `Idle`, `InRenderPass` and `InComputePass` states
-- [ ] Implement `begin_render_pass` (Idle → InRenderPass)
-- [ ] Implement `end` (InRenderPass → Idle)
-- [ ] Implement `bind_pipeline`
-- [ ] Implement `bind_vertex_buffer`
-- [ ] Implement `draw`, callable only in `InRenderPass`
-- [ ] Add compile-fail tests (e.g. `trybuild`) showing `draw` outside a render pass does not compile
-- [ ] Implement `begin_compute_pass` as a type-state stub; full compute is out of scope for v1.0
+- [x] Implement `CommandEncoder<State>` with `Idle`, `InRenderPass` and `InComputePass` states
+- [x] Implement `begin_render_pass` (Idle → InRenderPass)
+- [x] Implement `end` (InRenderPass → Idle)
+- [x] Implement `bind_pipeline`
+- [x] Implement `bind_vertex_buffer`
+- [x] Implement `draw`, callable only in `InRenderPass`
+- [x] Add compile-fail tests (e.g. `trybuild`) showing `draw` outside a render pass does not compile (uses a `compile_fail` doctest instead of `trybuild`)
+- [x] Implement `begin_compute_pass` as a type-state stub; full compute is out of scope for v1.0
 
 **Verification (spec 2.4.3)**
-- [ ] Write Kani harnesses for command buffer submission state
-- [ ] Add the Kani harness job to CI
+- [x] Write Kani harnesses for command buffer submission state (not yet run; needs Linux)
+- [x] Add the Kani harness job to CI
 
 **Milestone**
 - [ ] Render a static, untextured, coloured triangle to the screen on all three backends
@@ -106,15 +108,15 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 3: Textures & Samplers (Weeks 9-12)
 
 **Images (spec 3.4)**
-- [ ] Implement `Texture` allocation with mipmap support and standard formats
-- [ ] Implement `ImageView` for a mip level or array layer range
-- [ ] Reject invalid `ImageView` sub-ranges at construction (contract plus `Result`)
-- [ ] Implement `Sampler` with linear filtering and clamp-to-edge
+- [x] Implement `Texture` allocation with mipmap support and standard formats
+- [x] Implement `ImageView` for a mip level or array layer range
+- [x] Reject invalid `ImageView` sub-ranges at construction (contract plus `Result`)
+- [x] Implement `Sampler` with linear filtering and clamp-to-edge
 
 **Upload (spec 2.4.2, Phase 3 roadmap)**
-- [ ] Implement CPU-to-GPU texture upload through `GpuMemory`
-- [ ] Add `requires` and `ensures` contracts to every upload function, as in spec 2.4.2
-- [ ] Add a unit test that upload round-trips bytes
+- [x] Implement CPU-to-GPU texture upload through `GpuMemory` (`upload` in `tpt-prism-image`, host arena only)
+- [x] Add `requires` and `ensures` contracts to every upload function, as in spec 2.4.2
+- [x] Add a unit test that upload round-trips bytes
 
 **Shader binding**
 - [ ] Add descriptor or binding model for sampled textures
@@ -128,21 +130,21 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 4: Depth, Stencil & Indexing (Weeks 13-16)
 
 **Depth and stencil (spec 3.2)**
-- [ ] Complete depth/stencil state on `GraphicsPipeline`
-- [ ] Add depth attachment support to `RenderPass` and `Framebuffer`
+- [ ] Complete depth/stencil state on `GraphicsPipeline` (stub only: presence is validated, no test/write/stencil behaviour yet)
+- [x] Add depth attachment support to `RenderPass` and `Framebuffer`
 - [ ] Support depth write on and off per pipeline (spec 2.5)
 
 **Indexing (spec 3.3)**
-- [ ] Implement `bind_index_buffer`
-- [ ] Implement `draw_indexed`
+- [x] Implement `bind_index_buffer`
+- [x] Implement `draw_indexed`
 
 **Uniforms**
 - [ ] Implement uniform buffer creation and updates
 - [ ] Support MVP matrix upload
 
 **Verification (spec 2.4.3)**
-- [ ] Run the full Kani pass on the VRAM sub-allocator
-- [ ] Prove no overlapping regions for allocation requests under the defined bound
+- [ ] Run the full Kani pass on the VRAM sub-allocator (harness written in `tpt-prism-image::memory`; not yet run)
+- [ ] Prove no overlapping regions for allocation requests under the defined bound (same harness; proof not yet run)
 
 **Milestone**
 - [ ] Render a rotating, depth-tested, textured 3D cube
@@ -168,10 +170,10 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 - [ ] Run the full cross-platform CI matrix (Windows, Linux X11 and Wayland, macOS) on every backend
 - [ ] Audit every `requires` and `ensures` contract against the spec
-- [ ] Audit the dependency tree against `deny.toml` and the dual-licence rule
-- [ ] Confirm no `build.rs` and no runtime shader compiler remain
-- [ ] Confirm the v1.0 exclusion list (spec 4) is not violated: no ray tracing, mesh shaders, tessellation, geometry shaders, dynamic rendering, dual-source blending, or multi-GPU
-- [ ] Complete rustdoc for all public items
-- [ ] Write the `CHANGELOG.md`
-- [ ] Decide crates.io publish order for the five crates and the umbrella crate
-- [ ] Publish v1.0 and tag the release
+- [x] Audit the dependency tree against `deny.toml` and the dual-licence rule (zero external dependencies; `cargo deny` licences, bans and sources pass)
+- [x] Confirm no `build.rs` and no runtime shader compiler remain
+- [x] Confirm the v1.0 exclusion list (spec 4) is not violated: no ray tracing, mesh shaders, tessellation, geometry shaders, dynamic rendering, dual-source blending, or multi-GPU
+- [x] Complete rustdoc for all public items (`#![warn(missing_docs)]` in every crate; `cargo doc` builds clean)
+- [x] Write the `CHANGELOG.md`
+- [x] Decide crates.io publish order for the five crates and the umbrella crate (see Decisions)
+- [ ] Publish v1.0 and tag the release (**not done: publishing excluded by request**)
