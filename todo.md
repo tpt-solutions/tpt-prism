@@ -81,7 +81,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Verify the shader pipeline adds no runtime compiler dependency (`scripts/check-policy.sh` rejects `naga`)
 
 **Graphics pipeline (spec 2.4.1, 3.2)**
-- [x] Implement `GraphicsPipeline` bundling vertex input, rasterization, depth/stencil (stub), and colour blend state
+- [x] Implement `GraphicsPipeline` bundling vertex input, rasterization, depth/stencil, and colour blend state
 - [x] Bind `GraphicsPipeline` to a specific `RenderPass` at creation (type-state)
 - [x] Support standard alpha blending (SourceOver) only (spec 4)
 - [x] Make viewport and scissor explicit on the pipeline (spec 2.5)
@@ -119,7 +119,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Add a unit test that upload round-trips bytes
 
 **Shader binding**
-- [ ] Add descriptor or binding model for sampled textures
+- [x] Add descriptor or binding model for sampled textures (`BindGroupLayout` / `BindGroup`, checked at construction; `bind_group` recorded)
 - [ ] Update the offline shader pipeline for texture sampling
 
 **Milestone**
@@ -130,17 +130,17 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 4: Depth, Stencil & Indexing (Weeks 13-16)
 
 **Depth and stencil (spec 3.2)**
-- [ ] Complete depth/stencil state on `GraphicsPipeline` (stub only: presence is validated, no test/write/stencil behaviour yet)
+- [x] Complete depth/stencil state on `GraphicsPipeline` (depth test, compare op, optional stencil face; stencil requires a stencil-capable format)
 - [x] Add depth attachment support to `RenderPass` and `Framebuffer`
-- [ ] Support depth write on and off per pipeline (spec 2.5)
+- [x] Support depth write on and off per pipeline (spec 2.5)
 
 **Indexing (spec 3.3)**
 - [x] Implement `bind_index_buffer`
 - [x] Implement `draw_indexed`
 
 **Uniforms**
-- [ ] Implement uniform buffer creation and updates
-- [ ] Support MVP matrix upload
+- [x] Implement uniform buffer creation and updates (`UniformBuffer`, 256-byte aligned)
+- [x] Support MVP matrix upload (`Mat4` column-major, `perspective_rh_zo` with depth in [0, 1]; host-side until a backend exists)
 
 **Verification (spec 2.4.3)**
 - [ ] Run the full Kani pass on the VRAM sub-allocator (harness written in `tpt-prism-image::memory`; not yet run)

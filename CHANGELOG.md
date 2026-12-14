@@ -26,6 +26,11 @@ All notable changes to tpt-prism are recorded here. The format follows
 - `GpuMemory` trait, `HostArena` interim allocator, `StorageBuffer`, and the
   `upload` function with contracts.
 - Kani proof harnesses for allocator non-overlap and draw recording.
+- Depth and stencil state (depth test, depth write, compare op, stencil face) with
+  stencil-format validation; `Depth24UnormStencil8` format.
+- Bind groups (`BindGroupLayout`, `BindGroup`) with exact layout checking, and
+  the `bind_group` command.
+- `UniformBuffer` and column-major `Mat4` with a `[0, 1]` depth perspective.
 
 ### Not yet implemented
 
