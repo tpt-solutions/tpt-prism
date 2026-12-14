@@ -1,0 +1,7 @@
+# Dependencies allowed to have a build script. Each entry needs a reason.
+# Our own crates must never have one (checked by scripts/check-policy.sh).
+#
+# ash: its build.rs only emits link directives when the `linked` feature is on.
+#      tpt-prism uses the default `loaded` feature, so the script does nothing
+#      and invokes no C compiler. Reviewed 2026-12-15.
+ash
