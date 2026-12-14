@@ -1,0 +1,18 @@
+# Copyright (c) 2026 TPT Solutions
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "tpt-prism-image"
+description = "Textures, image views, samplers and the interim GPU memory allocator for tpt-prism"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }
+
+[lints]
+workspace = true
