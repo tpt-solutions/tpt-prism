@@ -12,3 +12,8 @@ ash
 #      Reviewed 2026-12-15.
 proc-macro2
 quote
+
+# crc32fast: pulled in by the png crate (dev-dependency of tpt-prism-gpu, examples only).
+#      Its build script runs `rustc --version` and emits `cargo:rustc-cfg` lines for
+#      CRC intrinsics. It compiles no native code and links nothing. Reviewed 2026-12-15.
+crc32fast

@@ -17,6 +17,8 @@
 
 use std::marker::PhantomData;
 
+use raw_window_handle as rwh;
+
 use tpt_prism_command::CommandBuffer;
 use tpt_prism_contracts::{Acquired, Presented, Rendered, State};
 
@@ -50,6 +52,42 @@ pub enum WindowHandle {
         /// `NSView` pointer.
         ns_view: usize,
     },
+}
+
+impl WindowHandle {
+    /// Converts `raw-window-handle` types, as supplied by a windowing library.
+    ///
+    /// Windows needs both the `HWND` and the `HINSTANCE`, so a Win32 window
+    /// without an instance handle is rejected.
+    ///
+    /// # Errors
+    /// Returns [`SurfaceError::InvalidWindowHandle`] if the window and display
+    /// kinds do not match or a required field is missing.
+    pub fn from_raw(
+        window: rwh::RawWindowHandle,
+        display: rwh::RawDisplayHandle,
+    ) -> Result<Self, SurfaceError> {
+        use rwh::{RawDisplayHandle as D, RawWindowHandle as W};
+        let handle = match (window, display) {
+            (W::Win32(w), D::Windows(_)) => WindowHandle::Win32 {
+                hwnd: w.hwnd.get() as usize,
+                hinstance: w.hinstance.ok_or(SurfaceError::InvalidWindowHandle)?.get() as usize,
+            },
+            (W::Xlib(w), D::Xlib(d)) => WindowHandle::Xlib {
+                window: w.window as u64,
+                display: d.display.ok_or(SurfaceError::InvalidWindowHandle)?.as_ptr() as usize,
+            },
+            (W::Wayland(w), D::Wayland(d)) => WindowHandle::Wayland {
+                surface: w.surface.as_ptr() as usize,
+                display: d.display.as_ptr() as usize,
+            },
+            (W::AppKit(w), D::AppKit(_)) => WindowHandle::AppKit {
+                ns_view: w.ns_view.as_ptr() as usize,
+            },
+            _ => return Err(SurfaceError::InvalidWindowHandle),
+        };
+        Ok(handle)
+    }
 }
 
 /// How queued images are presented.
@@ -136,6 +174,28 @@ impl Surface {
         } else {
             Err(SurfaceError::InvalidWindowHandle)
         }
+    }
+
+    /// Wraps a window from any `raw-window-handle` provider (for example a
+    /// `winit` window). Prism copies the handle values and does not keep the
+    /// window alive; the host must keep the window open while the surface exists.
+    ///
+    /// # Errors
+    /// Returns [`SurfaceError::InvalidWindowHandle`] if the window has no
+    /// handle, the handle kinds do not match, or a field is null.
+    pub fn from_window<W>(window: &W) -> Result<Self, SurfaceError>
+    where
+        W: rwh::HasWindowHandle + rwh::HasDisplayHandle,
+    {
+        let window_raw = window
+            .window_handle()
+            .map_err(|_| SurfaceError::InvalidWindowHandle)?
+            .as_raw();
+        let display_raw = window
+            .display_handle()
+            .map_err(|_| SurfaceError::InvalidWindowHandle)?
+            .as_raw();
+        Self::new(WindowHandle::from_raw(window_raw, display_raw)?)
     }
 
     /// The host window handle.
@@ -345,6 +405,41 @@ mod tests {
             hinstance: 1,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn converts_raw_win32_handles() {
+        use std::num::NonZeroIsize;
+        let window =
+            rwh::RawWindowHandle::Win32(rwh::Win32WindowHandle::new(NonZeroIsize::new(7).unwrap()));
+        let display = rwh::RawDisplayHandle::Windows(rwh::WindowsDisplayHandle::new());
+        let mut win = rwh::Win32WindowHandle::new(NonZeroIsize::new(7).unwrap());
+        win.hinstance = Some(NonZeroIsize::new(9).unwrap());
+        let window_full = rwh::RawWindowHandle::Win32(win);
+        assert_eq!(
+            WindowHandle::from_raw(window_full, display),
+            Ok(WindowHandle::Win32 {
+                hwnd: 7,
+                hinstance: 9
+            })
+        );
+        // No instance handle: rejected.
+        assert_eq!(
+            WindowHandle::from_raw(window, display),
+            Err(SurfaceError::InvalidWindowHandle)
+        );
+    }
+
+    #[test]
+    fn rejects_mismatched_raw_kinds() {
+        let window = rwh::RawWindowHandle::AppKit(rwh::AppKitWindowHandle::new(
+            std::ptr::NonNull::dangling(),
+        ));
+        let display = rwh::RawDisplayHandle::Windows(rwh::WindowsDisplayHandle::new());
+        assert_eq!(
+            WindowHandle::from_raw(window, display),
+            Err(SurfaceError::InvalidWindowHandle)
+        );
     }
 
     #[test]
