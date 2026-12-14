@@ -18,6 +18,9 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod bindings;
+
+use bindings::{BindGroupLayout, MAX_BIND_GROUPS};
 use tpt_prism_image::{Format, ImageView};
 
 /// Invariant brand. Two brands are equal only if they come from the same
@@ -95,6 +98,14 @@ pub enum PipelineError {
     InvalidViewport,
     /// Depth/stencil state was given but the pass has no depth attachment.
     DepthStencilWithoutAttachment,
+    /// A vertex attribute refers to a missing binding or runs past its stride.
+    /// Stencil state was given but the depth attachment has no stencil component.
+    StencilWithoutStencilFormat,
+    /// More bind group layouts than [`MAX_BIND_GROUPS`].
+    TooManyBindGroups {
+        /// Number of layouts supplied.
+        count: usize,
+    },
     /// A vertex attribute refers to a missing binding or runs past its stride.
     InvalidVertexAttribute {
         /// Shader location of the attribute.
@@ -227,8 +238,19 @@ impl<'b> RenderPass<'b> {
         if desc.viewport.width <= 0.0 || desc.viewport.height <= 0.0 {
             return Err(PipelineError::InvalidViewport);
         }
-        if desc.depth_stencil.is_some() && self.desc.depth_attachment.is_none() {
-            return Err(PipelineError::DepthStencilWithoutAttachment);
+        if let Some(ds) = desc.depth_stencil {
+            let attachment = self
+                .desc
+                .depth_attachment
+                .ok_or(PipelineError::DepthStencilWithoutAttachment)?;
+            if ds.stencil.is_some() && !attachment.format.has_stencil() {
+                return Err(PipelineError::StencilWithoutStencilFormat);
+            }
+        }
+        if desc.bind_group_layouts.len() > MAX_BIND_GROUPS {
+            return Err(PipelineError::TooManyBindGroups {
+                count: desc.bind_group_layouts.len(),
+            });
         }
         desc.vertex_input.validate()?;
         Ok(GraphicsPipeline {
@@ -418,12 +440,71 @@ pub struct RasterizationState {
     pub front_face: FrontFace,
 }
 
-/// Depth and stencil state. Only the presence of the state is validated here.
-/// Depth test, write and stencil behaviour arrive in Phase 4.
+/// Comparison used by depth and stencil tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareOp {
+    /// Always fails.
+    Never,
+    /// Passes when the new value is less than the stored value.
+    #[default]
+    Less,
+    /// Passes when less than or equal.
+    LessEqual,
+    /// Passes when equal.
+    Equal,
+    /// Passes when not equal.
+    NotEqual,
+    /// Passes when greater than or equal.
+    GreaterEqual,
+    /// Passes when greater.
+    Greater,
+    /// Always passes.
+    Always,
+}
+
+/// Stencil update applied after a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StencilOp {
+    /// Keep the stored value.
+    #[default]
+    Keep,
+    /// Write zero.
+    Zero,
+    /// Write the reference value.
+    Replace,
+    /// Increment, clamping at the maximum.
+    IncrementClamp,
+    /// Decrement, clamping at zero.
+    DecrementClamp,
+    /// Bitwise invert.
+    Invert,
+}
+
+/// Stencil test and update for one face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StencilFaceState {
+    /// Comparison against the stored value.
+    pub compare: CompareOp,
+    /// Operation when the stencil test fails.
+    pub fail_op: StencilOp,
+    /// Operation when stencil and depth tests pass.
+    pub pass_op: StencilOp,
+    /// Operation when the stencil test passes and the depth test fails.
+    pub depth_fail_op: StencilOp,
+}
+
+/// Depth and stencil state of a pipeline. Depth write is independent of depth
+/// test, so a pipeline can test without writing (or the reverse).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DepthStencilState {
     /// Whether depth testing is enabled.
     pub depth_test: bool,
+    /// Whether passing fragments write their depth.
+    pub depth_write: bool,
+    /// Depth comparison, used when `depth_test` is set.
+    pub depth_compare: CompareOp,
+    /// Stencil test and update, if stencil is enabled.
+    pub stencil: Option<StencilFaceState>,
 }
 
 /// Colour blending. v1.0 supports only standard SourceOver alpha blending (spec 4).
@@ -464,6 +545,8 @@ pub struct GraphicsPipelineDesc {
     pub scissor: Scissor,
     /// Subpass index. Must be 0 in v1.0.
     pub subpass: u32,
+    /// Bind group layouts, in set order. At most [`MAX_BIND_GROUPS`].
+    pub bind_group_layouts: Vec<BindGroupLayout>,
 }
 
 /// A graphics pipeline bound to the render pass with brand `'b`.
@@ -529,6 +612,7 @@ mod tests {
                 height: 480,
             },
             subpass: 0,
+            bind_group_layouts: Vec::new(),
         }
     }
 
@@ -574,7 +658,10 @@ mod tests {
         };
         with_render_pass(rp_desc, |rp| {
             let mut desc = pipeline_desc();
-            desc.depth_stencil = Some(DepthStencilState { depth_test: true });
+            desc.depth_stencil = Some(DepthStencilState {
+                depth_test: true,
+                ..Default::default()
+            });
             assert_eq!(
                 rp.create_graphics_pipeline(desc).err(),
                 Some(PipelineError::DepthStencilWithoutAttachment)
@@ -683,5 +770,213 @@ mod tests {
             assert_ne!(a.id(), b.id());
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod depth_and_binding_tests {
+    use super::bindings::*;
+    use super::*;
+    use tpt_prism_image::memory::HostArena;
+    use tpt_prism_image::{SubresourceRange, Texture, TextureDesc};
+
+    const SHADER: Shader = Shader {
+        spirv: &[],
+        msl: &[],
+        dxil: &[],
+    };
+
+    fn desc_with(
+        ds: Option<DepthStencilState>,
+        layouts: Vec<BindGroupLayout>,
+    ) -> GraphicsPipelineDesc {
+        GraphicsPipelineDesc {
+            vertex_shader: SHADER,
+            fragment_shader: SHADER,
+            vertex_input: VertexInputState::default(),
+            rasterization: RasterizationState::default(),
+            depth_stencil: ds,
+            color_blend: ColorBlendState::default(),
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Scissor {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            subpass: 0,
+            bind_group_layouts: layouts,
+        }
+    }
+
+    fn depth_pass(format: Format) -> RenderPassDesc {
+        RenderPassDesc {
+            depth_attachment: Some(AttachmentDesc {
+                format,
+                load_op: LoadOp::Clear,
+                store_op: StoreOp::Store,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn stencil_face() -> StencilFaceState {
+        StencilFaceState {
+            compare: CompareOp::Equal,
+            pass_op: StencilOp::Replace,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn depth_write_and_test_are_independent_and_stencil_needs_stencil_format() {
+        let ds = DepthStencilState {
+            depth_test: true,
+            depth_write: false,
+            depth_compare: CompareOp::LessEqual,
+            stencil: None,
+        };
+        with_render_pass(depth_pass(Format::Depth32Float), |rp| {
+            let p = rp
+                .create_graphics_pipeline(desc_with(Some(ds), vec![]))
+                .unwrap();
+            let state = p.desc().depth_stencil.unwrap();
+            assert!(state.depth_test && !state.depth_write);
+        })
+        .unwrap();
+
+        let with_stencil = DepthStencilState {
+            stencil: Some(stencil_face()),
+            ..ds
+        };
+        with_render_pass(depth_pass(Format::Depth32Float), |rp| {
+            assert_eq!(
+                rp.create_graphics_pipeline(desc_with(Some(with_stencil), vec![]))
+                    .err(),
+                Some(PipelineError::StencilWithoutStencilFormat)
+            );
+        })
+        .unwrap();
+        with_render_pass(depth_pass(Format::Depth24UnormStencil8), |rp| {
+            assert!(rp
+                .create_graphics_pipeline(desc_with(Some(with_stencil), vec![]))
+                .is_ok());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn layouts_reject_duplicate_slots_and_cap_bind_groups() {
+        let entry = |b| BindingEntry {
+            binding: b,
+            ty: BindingType::UniformBuffer,
+        };
+        assert_eq!(
+            BindGroupLayout::new(vec![entry(0), entry(0)]),
+            Err(BindingError::DuplicateBinding { binding: 0 })
+        );
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let layouts = vec![BindGroupLayout::default(); MAX_BIND_GROUPS + 1];
+            assert_eq!(
+                rp.create_graphics_pipeline(desc_with(None, layouts)).err(),
+                Some(PipelineError::TooManyBindGroups {
+                    count: MAX_BIND_GROUPS + 1
+                })
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn bind_group_must_match_layout_exactly() {
+        let mut arena = HostArena::new(1 << 16);
+        let uniform = tpt_prism_image::memory::StorageBuffer::new(&mut arena, 64, 4)
+            .unwrap()
+            .allocation();
+        let texture = Texture::new(
+            &mut arena,
+            TextureDesc {
+                width: 2,
+                height: 2,
+                array_layers: 1,
+                mip_levels: 1,
+                format: Format::Rgba8Unorm,
+            },
+        )
+        .unwrap();
+        let view = texture
+            .view(SubresourceRange {
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+            })
+            .unwrap();
+        let layout = BindGroupLayout::new(vec![
+            BindingEntry {
+                binding: 0,
+                ty: BindingType::UniformBuffer,
+            },
+            BindingEntry {
+                binding: 1,
+                ty: BindingType::SampledTexture,
+            },
+            BindingEntry {
+                binding: 2,
+                ty: BindingType::Sampler,
+            },
+        ])
+        .unwrap();
+
+        let ok = BindGroup::new(
+            &layout,
+            vec![
+                (0, BindingResource::UniformBuffer(uniform)),
+                (1, BindingResource::SampledTexture(view)),
+                (2, sampler_resource()),
+            ],
+        );
+        assert!(ok.is_ok());
+
+        assert_eq!(
+            BindGroup::new(&layout, vec![(0, BindingResource::UniformBuffer(uniform))]).err(),
+            Some(BindingError::MissingBinding { binding: 1 })
+        );
+        assert_eq!(
+            BindGroup::new(
+                &layout,
+                vec![
+                    (0, BindingResource::SampledTexture(view)),
+                    (1, BindingResource::SampledTexture(view)),
+                    (2, sampler_resource()),
+                ]
+            )
+            .err(),
+            Some(BindingError::TypeMismatch { binding: 0 })
+        );
+        assert_eq!(
+            BindGroup::new(
+                &layout,
+                vec![
+                    (0, BindingResource::UniformBuffer(uniform)),
+                    (1, BindingResource::SampledTexture(view)),
+                    (2, sampler_resource()),
+                    (9, BindingResource::UniformBuffer(uniform)),
+                ]
+            )
+            .err(),
+            Some(BindingError::UnknownBinding { binding: 9 })
+        );
+    }
+
+    fn sampler_resource<'v>() -> BindingResource<'v> {
+        BindingResource::Sampler(tpt_prism_image::Sampler::linear_clamp_to_edge())
     }
 }

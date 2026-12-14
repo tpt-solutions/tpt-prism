@@ -22,8 +22,10 @@
 
 use std::marker::PhantomData;
 
+use tpt_prism_contracts::requires;
 use tpt_prism_contracts::{Idle, InComputePass, InRenderPass, State};
 use tpt_prism_image::memory::{Allocation, StorageBuffer};
+use tpt_prism_pipeline::bindings::{BindGroup, MAX_BIND_GROUPS};
 use tpt_prism_pipeline::{Brand, Framebuffer, GraphicsPipeline, RenderPass};
 
 /// Index element type for [`CommandEncoder::bind_index_buffer`].
@@ -69,6 +71,13 @@ pub enum Command {
         allocation: Allocation,
         /// Index element type.
         index_type: IndexType,
+    },
+    /// Binds a bind group to a set index.
+    BindGroup {
+        /// Set index, below [`tpt_prism_pipeline::bindings::MAX_BIND_GROUPS`].
+        set: u32,
+        /// Bind group id.
+        group: u64,
     },
     /// Non-indexed draw.
     Draw {
@@ -187,6 +196,21 @@ impl<'b> CommandEncoder<'b, InRenderPass> {
         });
     }
 
+    /// Binds a bind group to `set`.
+    ///
+    /// # Contracts
+    /// - requires: `set < MAX_BIND_GROUPS`
+    pub fn bind_group(&mut self, set: u32, group: &BindGroup<'_>) {
+        requires!(
+            (set as usize) < MAX_BIND_GROUPS,
+            "bind group set index out of range"
+        );
+        self.record(Command::BindGroup {
+            set,
+            group: group.id(),
+        });
+    }
+
     /// Records a non-indexed draw.
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         self.record(Command::Draw {
@@ -254,6 +278,7 @@ mod tests {
                 height: 4,
             },
             subpass: 0,
+            bind_group_layouts: Vec::new(),
         }
     }
 
@@ -315,6 +340,27 @@ mod tests {
                 Command::DrawIndexed {
                     indices: 6,
                     instances: 2,
+                }
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn bind_group_is_recorded_with_its_set() {
+        use tpt_prism_pipeline::bindings::{BindGroupLayout, BindingResource};
+        let layout = BindGroupLayout::default();
+        let group = BindGroup::new(&layout, Vec::<(u32, BindingResource<'_>)>::new()).unwrap();
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let fb = rp.create_framebuffer(Vec::new()).unwrap();
+            let mut pass = CommandEncoder::new().begin_render_pass(&rp, &fb);
+            pass.bind_group(1, &group);
+            let buffer = pass.end().finish();
+            assert_eq!(
+                buffer.commands()[1],
+                Command::BindGroup {
+                    set: 1,
+                    group: group.id(),
                 }
             );
         })
