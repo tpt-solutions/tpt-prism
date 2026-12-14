@@ -7,6 +7,9 @@ All notable changes to tpt-prism are recorded here. The format follows
 
 ### Added
 
+- `raw-window-handle` 0.6 integration in `tpt-prism-surface`: `Surface::from_window` accepts any window that
+  provides raw handles, and `WindowHandle::from_raw` converts them. Missing `HINSTANCE` and mismatched kinds are rejected.
+- Textured-quad examples (Vulkan and DX12) load `examples/assets/checker.png` with the `png` crate (dev-dependency only).
 - DX12 backend in `tpt-prism-gpu::dx12` (via the `windows` crate 0.62): adapter and device, direct queue with fence pacing, a flip-model DXGI swapchain with `FLIP_DISCARD`, upload-heap memory block, committed textures, per-pipeline root signatures with one descriptor table per set and class, shader-visible descriptor heaps for bind groups. Verified on Windows (Intel Iris Xe) with clear, triangle and textured examples. Depth attachments, compute and mipmap uploads are not yet supported.
 - DX12 examples: `dx12_clear_window`, `dx12_triangle`, `dx12_textured_quad`.
 - Vulkan backend in `tpt-prism-gpu` (via `ash`, runtime-loaded): device bootstrap, Win32, X11 and

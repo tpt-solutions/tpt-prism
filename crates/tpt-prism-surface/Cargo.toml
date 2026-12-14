@@ -12,6 +12,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Host window handles (MIT OR Apache-2.0, no build script, no FFI of its own).
+raw-window-handle = "0.6"
 tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }
 tpt-prism-command = { path = "../tpt-prism-command", version = "0.1.0" }
 

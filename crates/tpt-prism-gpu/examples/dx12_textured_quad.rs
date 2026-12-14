@@ -3,7 +3,8 @@
 
 //! Phase 3 and 4 milestone: a textured, indexed quad rotating under an MVP uniform.
 //!
-//! The texture is a generated checkerboard, uploaded through a staging buffer.
+//! The texture is a checkerboard PNG loaded from `examples/assets/checker.png`,
+//! uploaded through a staging buffer.
 //! Set 0 holds the camera uniform. Set 1 holds the texture and the sampler.
 //!
 //! Usage: `cargo run -p tpt-prism-gpu --example textured_quad -- [frames]`
@@ -33,7 +34,6 @@ mod app {
 
     const WIDTH: u32 = 800;
     const HEIGHT: u32 = 600;
-    const TEXTURE_SIZE: u32 = 64;
 
     fn vertex_bytes() -> Vec<u8> {
         // Position (x, y) then uv (u, v), 16 bytes per vertex.
@@ -57,21 +57,21 @@ mod app {
             .collect()
     }
 
-    /// Yellow and dark blue checkerboard, RGBA8, row by row.
-    fn checkerboard() -> Vec<u8> {
-        let mut texels = Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE * 4) as usize);
-        for y in 0..TEXTURE_SIZE {
-            for x in 0..TEXTURE_SIZE {
-                let yellow = ((x / 8) + (y / 8)) % 2 == 0;
-                let rgba: [u8; 4] = if yellow {
-                    [255, 220, 0, 255]
-                } else {
-                    [30, 40, 160, 255]
-                };
-                texels.extend_from_slice(&rgba);
-            }
-        }
-        texels
+    /// Loads an 8-bit RGBA PNG from `examples/assets/`. Returns width, height and texels.
+    fn load_png(name: &str) -> (u32, u32, Vec<u8>) {
+        let path = format!("{}/examples/assets/{name}", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("open {path}: {e}"));
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .expect("PNG header");
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("PNG pixels");
+        assert!(
+            info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight,
+            "expected an 8-bit RGBA PNG"
+        );
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
     }
 
     fn round_up_256(n: usize) -> u64 {
@@ -117,18 +117,18 @@ mod app {
             .expect("register indices");
 
         // Texture: allocate, stage the texels, copy them in, then register the image.
+        let (tex_width, tex_height, texels) = load_png("checker.png");
         let texture = Texture::new(
             &mut memory,
             TextureDesc {
-                width: TEXTURE_SIZE,
-                height: TEXTURE_SIZE,
+                width: tex_width,
+                height: tex_height,
                 array_layers: 1,
                 mip_levels: 1,
                 format: Format::Rgba8Unorm,
             },
         )
         .expect("texture");
-        let texels = checkerboard();
         let staging =
             StorageBuffer::new(&mut memory, round_up_512(texels.len()), 512).expect("staging");
         upload(&mut memory, &staging, 0, &texels).expect("upload texels");

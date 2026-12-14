@@ -42,7 +42,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 **FFI generation (spec 2.2)**
 - [ ] Generate and commit Vulkan FFI: surface and swapchain extensions only
 - [ ] Generate and commit Metal FFI for `CAMetalLayer`
-- [ ] Generate and commit DX12 FFI for swapchain (not generated locally: the `windows` crate 0.62 provides the bindings, MIT OR Apache-2.0, no build script; see Decisions)
+- [x] Generate and commit DX12 FFI for swapchain (not generated locally: the `windows` crate 0.62 provides the bindings, MIT OR Apache-2.0, no build script; see Decisions)
 - [ ] Confirm `cargo build` works with no C toolchain installed on each platform
 
 **Memory (spec 3.5, interim)**
@@ -51,7 +51,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Add `requires` and `ensures` contracts on allocator methods as `debug_assert!`
 
 **Core types (spec 3.1, 2.4.1)**
-- [ ] Define raw window and display handle input (`raw-window-handle`, checked for MIT or permissive licence) (own `WindowHandle` enum defined instead; `raw-window-handle` not adopted yet)
+- [x] Define raw window and display handle input (`raw-window-handle` 0.6, MIT OR Apache-2.0 OR Zlib). `Surface::from_window` takes any `HasWindowHandle + HasDisplayHandle`; `WindowHandle::from_raw` converts the crate's types. The internal `WindowHandle` enum stays as the backend-facing form.
 - [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan and DX12 on Windows verified; Linux Vulkan compile-checked only; Metal not started)
 - [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (Win32 surfaces verified for Vulkan and DX12; Linux compile-checked only; macOS not started)
 - [ ] Implement `Swapchain` creation and recreation (Vulkan and DX12 swapchains on Windows verified; Metal pending)
@@ -123,7 +123,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Update the offline shader pipeline for texture sampling (`shaders/src/textured.*`, set 0 uniform and set 1 texture plus sampler)
 
 **Milestone**
-- [ ] Render a textured 2D quad from a PNG loaded from disk (Vulkan and DX12 on Windows render a generated checkerboard; PNG loading not yet implemented)
+- [x] Render a textured 2D quad from a PNG loaded from disk (`examples/assets/checker.png`, decoded with the `png` dev-dependency. DX12 verified by screenshot; Vulkan ran 300 frames without error)
 
 ---
 

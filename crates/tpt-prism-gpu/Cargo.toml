@@ -32,7 +32,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# PNG decoding for the textured-quad examples only (MIT OR Apache-2.0). Not a library dependency.
 # Examples open a plain Win32 window with the raw bindings (MIT OR Apache-2.0, no build script).
+[dev-dependencies]
+png = "0.17"
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
