@@ -42,7 +42,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 **FFI generation (spec 2.2)**
 - [ ] Generate and commit Vulkan FFI: surface and swapchain extensions only
 - [ ] Generate and commit Metal FFI for `CAMetalLayer`
-- [ ] Generate and commit DX12 FFI for swapchain
+- [ ] Generate and commit DX12 FFI for swapchain (not generated locally: the `windows` crate 0.62 provides the bindings, MIT OR Apache-2.0, no build script; see Decisions)
 - [ ] Confirm `cargo build` works with no C toolchain installed on each platform
 
 **Memory (spec 3.5, interim)**
@@ -52,9 +52,9 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Core types (spec 3.1, 2.4.1)**
 - [ ] Define raw window and display handle input (`raw-window-handle`, checked for MIT or permissive licence) (own `WindowHandle` enum defined instead; `raw-window-handle` not adopted yet)
-- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan on Windows verified; Linux compile-checked only; Metal and DX12 not started)
-- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (handle validation done; platform creation pending)
-- [ ] Implement `Swapchain` creation and recreation (backend-agnostic layer done over `SwapchainBackend`; platform backends pending)
+- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan and DX12 on Windows verified; Linux Vulkan compile-checked only; Metal not started)
+- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (Win32 surfaces verified for Vulkan and DX12; Linux compile-checked only; macOS not started)
+- [ ] Implement `Swapchain` creation and recreation (Vulkan and DX12 swapchains on Windows verified; Metal pending)
 - [x] Implement `PresentMode`: `VSync`, `Immediate`, `Mailbox`
 - [x] Define type-state lifecycle: `Acquired` → `Rendered` → `Presented`
 - [x] Implement `Swapchain::acquire_next_image()` returning `ImageIndex`
@@ -63,7 +63,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Confirm no hidden frame pacing or automatic resize logic (spec 2.5)
 
 **Milestone**
-- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS (Vulkan on Windows verified at 60 fps; Linux unrun; macOS not started)
+- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS (Vulkan and DX12 on Windows verified at about 60 fps; Linux unrun; macOS not started)
 
 ---
 
@@ -101,7 +101,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Add the Kani harness job to CI
 
 **Milestone**
-- [ ] Render a static, untextured, coloured triangle to the screen on all three backends (Vulkan on Windows verified; Metal and DX12 pending)
+- [ ] Render a static, untextured, coloured triangle to the screen on all three backends (Vulkan and DX12 on Windows verified; Metal pending)
 
 ---
 
@@ -123,7 +123,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Update the offline shader pipeline for texture sampling (`shaders/src/textured.*`, set 0 uniform and set 1 texture plus sampler)
 
 **Milestone**
-- [ ] Render a textured 2D quad from a PNG loaded from disk (Vulkan on Windows renders a generated checkerboard; PNG loading not yet implemented)
+- [ ] Render a textured 2D quad from a PNG loaded from disk (Vulkan and DX12 on Windows render a generated checkerboard; PNG loading not yet implemented)
 
 ---
 
