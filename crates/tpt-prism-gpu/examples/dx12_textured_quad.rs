@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 TPT Solutions
+
+//! Phase 3 and 4 milestone: a textured, indexed quad rotating under an MVP uniform.
+//!
+//! The texture is a generated checkerboard, uploaded through a staging buffer.
+//! Set 0 holds the camera uniform. Set 1 holds the texture and the sampler.
+//!
+//! Usage: `cargo run -p tpt-prism-gpu --example textured_quad -- [frames]`
+
+#[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
+mod app {
+    use super::common;
+
+    use tpt_prism_command::{CommandEncoder, IndexType};
+    use tpt_prism_gpu::dx12::{Dx12Device, Dx12Swapchain};
+    use tpt_prism_gpu::shaders::{TEXTURED_FRAGMENT, TEXTURED_VERTEX};
+    use tpt_prism_image::memory::{upload, StorageBuffer};
+    use tpt_prism_image::uniform::{Mat4, UniformBuffer};
+    use tpt_prism_image::{Format, Sampler, SubresourceRange, Texture, TextureDesc};
+    use tpt_prism_pipeline::bindings::{
+        BindGroup, BindGroupLayout, BindingEntry, BindingResource, BindingType,
+    };
+    use tpt_prism_pipeline::{
+        with_render_pass, AttachmentDesc, BlendState, ColorBlendState, GraphicsPipelineDesc,
+        LoadOp, RasterizationState, RenderPassDesc, Scissor, StoreOp, VertexAttribute,
+        VertexBinding, VertexFormat, VertexInputState, Viewport,
+    };
+    use tpt_prism_surface::{PresentMode, Surface, Swapchain, SwapchainDesc};
+
+    const WIDTH: u32 = 800;
+    const HEIGHT: u32 = 600;
+    const TEXTURE_SIZE: u32 = 64;
+
+    fn vertex_bytes() -> Vec<u8> {
+        // Position (x, y) then uv (u, v), 16 bytes per vertex.
+        let vertices: [[f32; 4]; 4] = [
+            [-0.8, -0.8, 0.0, 0.0],
+            [0.8, -0.8, 1.0, 0.0],
+            [0.8, 0.8, 1.0, 1.0],
+            [-0.8, 0.8, 0.0, 1.0],
+        ];
+        vertices
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_ne_bytes())
+            .collect()
+    }
+
+    fn index_bytes() -> Vec<u8> {
+        [0u16, 1, 2, 2, 3, 0]
+            .iter()
+            .flat_map(|i| i.to_ne_bytes())
+            .collect()
+    }
+
+    /// Yellow and dark blue checkerboard, RGBA8, row by row.
+    fn checkerboard() -> Vec<u8> {
+        let mut texels = Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE * 4) as usize);
+        for y in 0..TEXTURE_SIZE {
+            for x in 0..TEXTURE_SIZE {
+                let yellow = ((x / 8) + (y / 8)) % 2 == 0;
+                let rgba: [u8; 4] = if yellow {
+                    [255, 220, 0, 255]
+                } else {
+                    [30, 40, 160, 255]
+                };
+                texels.extend_from_slice(&rgba);
+            }
+        }
+        texels
+    }
+
+    fn round_up_256(n: usize) -> u64 {
+        n.next_multiple_of(256) as u64
+    }
+
+    fn round_up_512(n: usize) -> u64 {
+        n.next_multiple_of(512) as u64
+    }
+
+    pub(super) fn run() {
+        let frames = common::frame_limit(600);
+        let window = common::open("tpt-prism: textured quad", WIDTH, HEIGHT);
+        let surface = Surface::new(window.handle).expect("valid window handle");
+        let device = Dx12Device::new(window.handle, 64 << 20).expect("DX12 device");
+        println!("adapter: {}", device.adapter_name());
+
+        let desc = SwapchainDesc {
+            width: WIDTH,
+            height: HEIGHT,
+            present_mode: PresentMode::VSync,
+        };
+        let backend = Dx12Swapchain::new(device.clone(), desc).expect("swapchain");
+        let mut swapchain = Swapchain::new(surface, Box::new(backend), desc).expect("swapchain");
+
+        let mut memory = device.memory();
+
+        // Geometry.
+        let vertex_data = vertex_bytes();
+        let vertex_buffer = StorageBuffer::new(&mut memory, round_up_256(vertex_data.len()), 256)
+            .expect("vertices");
+        upload(&mut memory, &vertex_buffer, 0, &vertex_data).expect("upload vertices");
+        device
+            .register_buffer(&vertex_buffer)
+            .expect("register vertices");
+
+        let index_data = index_bytes();
+        let index_buffer =
+            StorageBuffer::new(&mut memory, round_up_256(index_data.len()), 256).expect("indices");
+        upload(&mut memory, &index_buffer, 0, &index_data).expect("upload indices");
+        device
+            .register_buffer(&index_buffer)
+            .expect("register indices");
+
+        // Texture: allocate, stage the texels, copy them in, then register the image.
+        let texture = Texture::new(
+            &mut memory,
+            TextureDesc {
+                width: TEXTURE_SIZE,
+                height: TEXTURE_SIZE,
+                array_layers: 1,
+                mip_levels: 1,
+                format: Format::Rgba8Unorm,
+            },
+        )
+        .expect("texture");
+        let texels = checkerboard();
+        let staging =
+            StorageBuffer::new(&mut memory, round_up_512(texels.len()), 512).expect("staging");
+        upload(&mut memory, &staging, 0, &texels).expect("upload texels");
+        device.register_buffer(&staging).expect("register staging");
+        device.register_texture(&texture).expect("register texture");
+        device
+            .upload_texture(&texture, &staging)
+            .expect("texture copy");
+        let full = SubresourceRange {
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        };
+        let view = texture.view(full).expect("view");
+
+        // Uniform camera matrix, rewritten every frame.
+        let uniform = UniformBuffer::new(&mut memory, 64).expect("uniform");
+        device
+            .register_buffer(uniform.buffer())
+            .expect("register uniform");
+
+        let layout_camera = BindGroupLayout::new(vec![BindingEntry {
+            binding: 0,
+            ty: BindingType::UniformBuffer,
+        }])
+        .expect("camera layout");
+        let layout_texture = BindGroupLayout::new(vec![
+            BindingEntry {
+                binding: 1,
+                ty: BindingType::SampledTexture,
+            },
+            BindingEntry {
+                binding: 2,
+                ty: BindingType::Sampler,
+            },
+        ])
+        .expect("texture layout");
+        let group_camera = BindGroup::new(
+            &layout_camera,
+            vec![(
+                0,
+                BindingResource::UniformBuffer(uniform.buffer().allocation()),
+            )],
+        )
+        .expect("camera group");
+        let group_texture = BindGroup::new(
+            &layout_texture,
+            vec![
+                (1, BindingResource::SampledTexture(view)),
+                (2, BindingResource::Sampler(Sampler::linear_clamp_to_edge())),
+            ],
+        )
+        .expect("texture group");
+        device
+            .register_bind_group(&group_camera, &layout_camera)
+            .expect("register camera group");
+        device
+            .register_bind_group(&group_texture, &layout_texture)
+            .expect("register texture group");
+
+        let pass = RenderPassDesc {
+            color_attachments: vec![AttachmentDesc {
+                format: Format::Bgra8Unorm,
+                load_op: LoadOp::Clear,
+                store_op: StoreOp::Store,
+            }],
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+            ..Default::default()
+        };
+        let pipeline_desc = GraphicsPipelineDesc {
+            vertex_shader: TEXTURED_VERTEX,
+            fragment_shader: TEXTURED_FRAGMENT,
+            vertex_input: VertexInputState {
+                bindings: vec![VertexBinding {
+                    binding: 0,
+                    stride: 16,
+                }],
+                attributes: vec![
+                    VertexAttribute {
+                        location: 0,
+                        binding: 0,
+                        format: VertexFormat::Float32x2,
+                        offset: 0,
+                    },
+                    VertexAttribute {
+                        location: 1,
+                        binding: 0,
+                        format: VertexFormat::Float32x2,
+                        offset: 8,
+                    },
+                ],
+            },
+            rasterization: RasterizationState::default(),
+            depth_stencil: None,
+            color_blend: ColorBlendState {
+                blend: BlendState::Disabled,
+            },
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: WIDTH as f32,
+                height: HEIGHT as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Scissor {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            subpass: 0,
+            bind_group_layouts: vec![layout_camera.clone(), layout_texture.clone()],
+        };
+        let projection = Mat4::perspective_rh_zo(
+            std::f32::consts::FRAC_PI_3,
+            WIDTH as f32 / HEIGHT as f32,
+            0.1,
+            10.0,
+        );
+
+        with_render_pass(pass, |rp| {
+            device.register_render_pass(&rp).expect("render pass");
+            let pipeline = rp
+                .create_graphics_pipeline(pipeline_desc)
+                .expect("pipeline description");
+            device.register_pipeline(&pipeline).expect("pipeline");
+            let fb = rp.create_external_framebuffer((WIDTH, HEIGHT));
+
+            let mut drawn = 0u32;
+            while drawn < frames && common::pump_messages() {
+                let frame = swapchain.acquire_next_image().expect("acquire");
+                // The previous frame has finished (acquire waited on it), so the uniform is free to write.
+                let angle = drawn as f32 * 0.02;
+                let mvp = projection
+                    .multiply(Mat4::translation(0.0, 0.0, -2.5))
+                    .multiply(Mat4::rotation_y(angle));
+                uniform
+                    .update_mat4(&mut memory, &mvp)
+                    .expect("uniform update");
+
+                let mut encoder = CommandEncoder::new().begin_render_pass(&rp, &fb);
+                encoder.bind_pipeline(&pipeline);
+                encoder.bind_vertex_buffer(0, &vertex_buffer);
+                encoder.bind_index_buffer(&index_buffer, IndexType::U16);
+                encoder.bind_group(0, &group_camera);
+                encoder.bind_group(1, &group_texture);
+                encoder.draw_indexed(6, 1);
+                let commands = encoder.end().finish();
+                let _presented = frame
+                    .submit(&commands)
+                    .expect("submit")
+                    .present()
+                    .expect("present");
+                drawn += 1;
+            }
+            println!("rendered {drawn} frames");
+        })
+        .expect("pass description");
+    }
+}
+
+#[cfg(windows)]
+fn main() {
+    app::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("this example currently runs on Windows only");
+}
