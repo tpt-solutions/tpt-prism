@@ -41,7 +41,10 @@ pub(crate) struct RenderPassEntry {
     pub(crate) render_pass: vk::RenderPass,
     pub(crate) clear: [f32; 4],
     pub(crate) color_count: usize,
-    pub(crate) attachment_count: usize,
+    /// Format of the depth attachment, if the pass has one.
+    pub(crate) depth_format: Option<vk::Format>,
+    /// Depth cleared by a `LoadOp::Clear` depth attachment.
+    pub(crate) clear_depth: f32,
 }
 
 /// A pipeline known to the device.
@@ -458,7 +461,8 @@ impl Device {
                 render_pass,
                 clear: desc.clear_color,
                 color_count: desc.color_attachments.len(),
-                attachment_count: attachments.len(),
+                depth_format: desc.depth_attachment.map(|depth| vk_format(depth.format)),
+                clear_depth: desc.clear_depth,
             },
         );
         Ok(())

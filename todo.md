@@ -13,6 +13,8 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - **Memory:** `tpt-matrix` is not built yet. Prism ships a minimal allocator behind a `GpuMemory` trait. `tpt-matrix` implements the trait later.
 - **Verification:** Kani, run in CI as dev tooling.
 - **Publish order (decided):** `tpt-prism-contracts`, `tpt-prism-image`, `tpt-prism-surface`, `tpt-prism-pipeline`, `tpt-prism-command`, then `tpt-prism`. This follows the dependency graph. Nothing has been published.
+- **Vulkan FFI (decided 2026-12-15):** `ash` 0.38 is the Vulkan binding. It is generated upstream from `vk.xml`, MIT OR Apache-2.0, and has no build script of its own. No local bindgen output is committed.
+- **Metal FFI (decided 2026-12-15):** `objc2-metal` and `objc2-quartz-core` (MIT OR Apache-2.0 OR Zlib), macOS targets only. Chosen over local bindgen, which needs Xcode headers and so cannot run on Windows. The `objc2` build script is allowlisted: it only emits `cfg` flags.
 - **Deny list:** cargo-deny 0.20 removed `licenses.deny`. GPL, AGPL, LGPL and MPL are denied by omission, because they are not in `allow`.
 
 ---
@@ -40,8 +42,8 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 1: Surface & Swapchain (Weeks 1-4)
 
 **FFI generation (spec 2.2)**
-- [ ] Generate and commit Vulkan FFI: surface and swapchain extensions only
-- [ ] Generate and commit Metal FFI for `CAMetalLayer`
+- [x] Generate and commit Vulkan FFI: surface and swapchain extensions only (`ash` 0.38 bindings, generated upstream from `vk.xml`; see Decisions)
+- [ ] Generate and commit Metal FFI for `CAMetalLayer` (`objc2-metal` and `objc2-quartz-core` added for macOS targets; see Decisions. Backend code not written yet)
 - [x] Generate and commit DX12 FFI for swapchain (not generated locally: the `windows` crate 0.62 provides the bindings, MIT OR Apache-2.0, no build script; see Decisions)
 - [ ] Confirm `cargo build` works with no C toolchain installed on each platform
 
@@ -97,7 +99,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Implement `begin_compute_pass` as a type-state stub; full compute is out of scope for v1.0
 
 **Verification (spec 2.4.3)**
-- [x] Write Kani harnesses for command buffer submission state (not yet run; needs Linux)
+- [x] Write Kani harnesses for command buffer submission state (`verification::draw_records_exact_arguments_and_closes_pass` passes under `cargo kani -p tpt-prism-command` in WSL Ubuntu 24.04)
 - [x] Add the Kani harness job to CI
 
 **Milestone**
@@ -143,11 +145,11 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Support MVP matrix upload (`Mat4` column-major, `perspective_rh_zo` with depth in [0, 1]; host-side until a backend exists)
 
 **Verification (spec 2.4.3)**
-- [ ] Run the full Kani pass on the VRAM sub-allocator (harness written in `tpt-prism-image::memory`; not yet run)
-- [ ] Prove no overlapping regions for allocation requests under the defined bound (same harness; proof not yet run)
+- [x] Run the full Kani pass on the VRAM sub-allocator (`memory::verification::allocations_never_overlap` passes under `cargo kani -p tpt-prism-image` in WSL Ubuntu 24.04)
+- [x] Prove no overlapping regions for allocation requests under the defined bound (same harness, proved by Kani in WSL Ubuntu 24.04)
 
 **Milestone**
-- [ ] Render a rotating, depth-tested, textured 3D cube
+- [x] Render a rotating, depth-tested, textured 3D cube (Vulkan and DX12 on Windows, screenshots taken; `cube` and `dx12_cube` examples)
 
 ---
 
@@ -169,7 +171,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 6: Hardening & v1.0 Release
 
 - [ ] Run the full cross-platform CI matrix (Windows, Linux X11 and Wayland, macOS) on every backend
-- [ ] Audit every `requires` and `ensures` contract against the spec
+- [ ] Audit every `requires` and `ensures` contract against the spec. Partial: contracts exist for the allocator, `upload`, uniform matrices, bind-group indices and draw recording, as spec 2.4.2 requires. Open: spec 3.5 asks for contracts on all unsafe FFI boundaries, and `tpt-prism-gpu` uses `Result` errors there instead of `requires!`/`ensures!`. Decide whether the FFI boundary needs contracts.
 - [x] Audit the dependency tree against `deny.toml` and the dual-licence rule (zero external dependencies; `cargo deny` licences, bans and sources pass)
 - [x] Confirm no `build.rs` and no runtime shader compiler remain
 - [x] Confirm the v1.0 exclusion list (spec 4) is not violated: no ray tracing, mesh shaders, tessellation, geometry shaders, dynamic rendering, dual-source blending, or multi-GPU

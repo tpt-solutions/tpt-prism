@@ -57,3 +57,9 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Threading",
 ] }
+
+# Metal bindings for macOS, generated upstream by the objc2 project (MIT OR Apache-2.0).
+# Chosen over local bindgen: bindgen needs Xcode headers, which only a Mac has.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLCommandQueue", "MTLLibrary", "MTLRenderPipeline", "MTLRenderPass", "MTLRenderCommandEncoder", "MTLCommandBuffer", "MTLBuffer", "MTLTexture", "MTLDepthStencil"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CAMetalLayer"] }

@@ -9,8 +9,13 @@ All notable changes to tpt-prism are recorded here. The format follows
 
 - `raw-window-handle` 0.6 integration in `tpt-prism-surface`: `Surface::from_window` accepts any window that
   provides raw handles, and `WindowHandle::from_raw` converts them. Missing `HINSTANCE` and mismatched kinds are rejected.
+- Depth in swapchain render passes on Vulkan and DX12: the swapchain owns a `Depth32Float` buffer that is recreated on resize. `RenderPassDesc::clear_depth` sets the depth clear value. DX12 pipelines take depth test, write and compare state. Verified on Windows by the cube examples.
+- Kani proofs (allocator non-overlap, draw recording) pass under `cargo kani` on Linux (WSL Ubuntu 24.04).
+- `objc2-metal` and `objc2-quartz-core` added as macOS-only dependencies (Metal FFI decision in `todo.md`). No Metal backend code yet.
+- Linux and macOS `cargo check` and `clippy -D warnings` pass for the whole workspace (checked locally; CI not yet run).
+- Cube examples (`cube`, `dx12_cube`): depth-tested, textured, rotating cube with a 36-index mesh. `Mat4::rotation_x` added. Verified on Windows with screenshots.
 - Textured-quad examples (Vulkan and DX12) load `examples/assets/checker.png` with the `png` crate (dev-dependency only).
-- DX12 backend in `tpt-prism-gpu::dx12` (via the `windows` crate 0.62): adapter and device, direct queue with fence pacing, a flip-model DXGI swapchain with `FLIP_DISCARD`, upload-heap memory block, committed textures, per-pipeline root signatures with one descriptor table per set and class, shader-visible descriptor heaps for bind groups. Verified on Windows (Intel Iris Xe) with clear, triangle and textured examples. Depth attachments, compute and mipmap uploads are not yet supported.
+- DX12 backend in `tpt-prism-gpu::dx12` (via the `windows` crate 0.62): adapter and device, direct queue with fence pacing, a flip-model DXGI swapchain with `FLIP_DISCARD`, upload-heap memory block, committed textures, per-pipeline root signatures with one descriptor table per set and class, shader-visible descriptor heaps for bind groups. Verified on Windows (Intel Iris Xe) with clear, triangle and textured examples. Stencil state, compute and mipmap uploads are not yet supported. Depth attachments and depth state are supported (see below).
 - DX12 examples: `dx12_clear_window`, `dx12_triangle`, `dx12_textured_quad`.
 - Vulkan backend in `tpt-prism-gpu` (via `ash`, runtime-loaded): device bootstrap, Win32, X11 and
   Wayland surfaces, swapchain creation and recreation, and command recording. Verified on

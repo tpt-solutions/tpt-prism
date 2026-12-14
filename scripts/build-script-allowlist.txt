@@ -17,3 +17,8 @@ quote
 #      Its build script runs `rustc --version` and emits `cargo:rustc-cfg` lines for
 #      CRC intrinsics. It compiles no native code and links nothing. Reviewed 2026-12-15.
 crc32fast
+
+# objc2: pulled in by objc2-metal and objc2-quartz-core, used only on macOS targets.
+#      Its build script reads TARGET and ABI variables and emits `cargo:rustc-cfg` lines
+#      for Apple target variants. It compiles no native code and links nothing. Reviewed 2026-12-15.
+objc2
