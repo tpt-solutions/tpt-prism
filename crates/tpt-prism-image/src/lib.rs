@@ -108,6 +108,11 @@ impl From<MemoryError> for ImageError {
     }
 }
 
+/// Alignment and size granularity of texture allocations. Chosen to satisfy the
+/// image alignment of every driver we target; a backend checks the real
+/// requirement when it binds the image.
+pub const TEXTURE_ALIGNMENT: u64 = 65536;
+
 /// GPU memory holding image data.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Texture {
@@ -141,7 +146,8 @@ impl Texture {
                 max,
             });
         }
-        let allocation = memory.allocate(byte_size(&desc), desc.format.bytes_per_texel())?;
+        let size = byte_size(&desc).next_multiple_of(TEXTURE_ALIGNMENT);
+        let allocation = memory.allocate(size, TEXTURE_ALIGNMENT)?;
         Ok(Self { desc, allocation })
     }
 
@@ -210,6 +216,11 @@ impl ImageView<'_> {
     /// The format of the underlying texture.
     pub const fn format(&self) -> Format {
         self.texture.desc.format
+    }
+
+    /// The texture this view refers to.
+    pub const fn texture(&self) -> &Texture {
+        self.texture
     }
 
     /// The viewed subresource range.
@@ -314,8 +325,9 @@ mod tests {
     fn texture_reserves_full_mip_chain() {
         let mut arena = HostArena::new(1 << 16);
         let texture = Texture::new(&mut arena, desc(4, 4, 3)).unwrap();
-        // 4x4 + 2x2 + 1x1 texels at 4 bytes each.
-        assert_eq!(texture.allocation().size(), (16 + 4 + 1) * 4);
+        // 4x4 + 2x2 + 1x1 texels at 4 bytes each is 84 bytes, rounded up to the
+        // texture granularity.
+        assert_eq!(texture.allocation().size(), TEXTURE_ALIGNMENT);
     }
 
     #[test]

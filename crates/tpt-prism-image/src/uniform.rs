@@ -117,8 +117,10 @@ pub struct UniformBuffer {
 }
 
 impl UniformBuffer {
-    /// Reserves `size` bytes, aligned for uniform access.
+    /// Reserves `size` bytes, rounded up to a multiple of [`UNIFORM_ALIGNMENT`] so the
+    /// whole range can be bound as a constant buffer.
     pub fn new<M: GpuMemory>(memory: &mut M, size: u64) -> Result<Self, MemoryError> {
+        let size = size.next_multiple_of(UNIFORM_ALIGNMENT);
         Ok(Self {
             buffer: StorageBuffer::new(memory, size, UNIFORM_ALIGNMENT)?,
         })

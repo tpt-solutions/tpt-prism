@@ -86,30 +86,29 @@ fn fit(cursor: u64, limit: u64, size: u64, alignment: u64) -> Option<u64> {
     (end <= limit).then_some(offset)
 }
 
-/// A host-side pool backed by a `Vec<u8>`. It stands in for VRAM until
-/// `tpt-matrix` is available.
+/// Bookkeeping for a pool of `capacity` bytes: which ranges are live.
+///
+/// It stores no bytes, so it can manage host memory and mapped GPU memory alike.
+/// Live blocks stay sorted by offset and pairwise disjoint.
 #[derive(Debug)]
-pub struct HostArena {
-    storage: Vec<u8>,
+pub struct RangeAllocator {
+    capacity: u64,
     /// Live allocations, sorted by offset and pairwise disjoint.
     live: Vec<Allocation>,
 }
 
-impl HostArena {
-    /// Creates a zeroed pool of `capacity` bytes.
-    ///
-    /// # Panics
-    /// Panics if `capacity` does not fit in `usize`.
-    pub fn new(capacity: u64) -> Self {
-        let len = usize::try_from(capacity).expect("arena capacity must fit in usize");
+impl RangeAllocator {
+    /// Creates an empty allocator over `capacity` bytes.
+    pub const fn new(capacity: u64) -> Self {
         Self {
-            storage: vec![0; len],
+            capacity,
             live: Vec::new(),
         }
     }
 
-    fn capacity(&self) -> u64 {
-        self.storage.len() as u64
+    /// Pool capacity in bytes.
+    pub const fn capacity(&self) -> u64 {
+        self.capacity
     }
 
     /// Finds the first gap that fits, returning its insertion index and offset.
@@ -121,12 +120,11 @@ impl HostArena {
             }
             cursor = block.offset + block.size;
         }
-        fit(cursor, self.capacity(), size, alignment).map(|offset| (self.live.len(), offset))
+        fit(cursor, self.capacity, size, alignment).map(|offset| (self.live.len(), offset))
     }
-}
 
-impl GpuMemory for HostArena {
-    fn allocate(&mut self, size: u64, alignment: u64) -> Result<Allocation, MemoryError> {
+    /// Reserves a range; see [`GpuMemory::allocate`] for the errors.
+    pub fn allocate(&mut self, size: u64, alignment: u64) -> Result<Allocation, MemoryError> {
         if size == 0 {
             return Err(MemoryError::ZeroSize);
         }
@@ -137,7 +135,7 @@ impl GpuMemory for HostArena {
             .find_gap(size, alignment)
             .ok_or(MemoryError::OutOfMemory {
                 requested: size,
-                capacity: self.capacity(),
+                capacity: self.capacity,
             })?;
         let allocation = Allocation { offset, size };
         self.live.insert(index, allocation);
@@ -151,7 +149,8 @@ impl GpuMemory for HostArena {
         Ok(allocation)
     }
 
-    fn free(&mut self, allocation: Allocation) {
+    /// Releases a live range. Freeing an unknown range is a contract violation.
+    pub fn free(&mut self, allocation: Allocation) {
         let position = self.live.iter().position(|a| *a == allocation);
         requires!(position.is_some(), "free of an allocation that is not live");
         if let Some(index) = position {
@@ -159,8 +158,52 @@ impl GpuMemory for HostArena {
         }
     }
 
+    /// `true` if `allocation` is currently live.
+    pub fn contains(&self, allocation: &Allocation) -> bool {
+        self.live.contains(allocation)
+    }
+
+    /// Capacity and usage.
+    pub fn bounds(&self) -> Bounds {
+        Bounds {
+            capacity: self.capacity,
+            used: self.live.iter().map(|a| a.size).sum(),
+        }
+    }
+}
+
+/// A host-side pool backed by a `Vec<u8>`. It stands in for VRAM in tests.
+#[derive(Debug)]
+pub struct HostArena {
+    storage: Vec<u8>,
+    ranges: RangeAllocator,
+}
+
+impl HostArena {
+    /// Creates a zeroed pool of `capacity` bytes.
+    ///
+    /// # Panics
+    /// Panics if `capacity` does not fit in `usize`.
+    pub fn new(capacity: u64) -> Self {
+        let len = usize::try_from(capacity).expect("arena capacity must fit in usize");
+        Self {
+            storage: vec![0; len],
+            ranges: RangeAllocator::new(capacity),
+        }
+    }
+}
+
+impl GpuMemory for HostArena {
+    fn allocate(&mut self, size: u64, alignment: u64) -> Result<Allocation, MemoryError> {
+        self.ranges.allocate(size, alignment)
+    }
+
+    fn free(&mut self, allocation: Allocation) {
+        self.ranges.free(allocation);
+    }
+
     fn map(&mut self, allocation: &Allocation) -> Result<&mut [u8], MemoryError> {
-        if !self.live.contains(allocation) {
+        if !self.ranges.contains(allocation) {
             return Err(MemoryError::UnknownAllocation);
         }
         let start = allocation.offset as usize;
@@ -169,10 +212,7 @@ impl GpuMemory for HostArena {
     }
 
     fn bounds(&self) -> Bounds {
-        Bounds {
-            capacity: self.capacity(),
-            used: self.live.iter().map(|a| a.size).sum(),
-        }
+        self.ranges.bounds()
     }
 }
 
