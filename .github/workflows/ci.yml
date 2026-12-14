@@ -1,0 +1,64 @@
+# Copyright (c) 2026 TPT Solutions
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: Build, test, lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the version and installs clippy and rustfmt.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+  deny:
+    name: Dependency policy (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
+  policy:
+    name: Repository policy (build.rs, bindgen, naga, Apache-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run policy checks
+        run: bash scripts/check-policy.sh
+
+  kani:
+    name: Kani proof harnesses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: model-checking/kani-github-action@v1
+        with:
+          args: --workspace
+      - name: Run proof harnesses
+        run: |
+          cargo kani -p tpt-prism-image
+          cargo kani -p tpt-prism-command

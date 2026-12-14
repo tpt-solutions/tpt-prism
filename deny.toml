@@ -1,0 +1,48 @@
+# Copyright (c) 2026 TPT Solutions
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# cargo-deny policy. Decisions are recorded in todo.md.
+# Dual-licensed crates are accepted when one option is allowed (for example
+# MIT OR Apache-2.0). Apache-only crates are rejected by scripts/check-policy.sh,
+# because cargo-deny cannot express "must offer MIT" on its own.
+# GPL, AGPL, LGPL and MPL are denied by omission: anything not in `allow` fails.
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# bindgen and naga are banned outright (no build-script FFI, no runtime shader compiler).
+# wgpu is banned because tpt-prism replaces it.
+deny = [
+    { name = "bindgen" },
+    { name = "naga" },
+    { name = "wgpu" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
