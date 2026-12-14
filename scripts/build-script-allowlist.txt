@@ -5,3 +5,10 @@
 #      tpt-prism uses the default `loaded` feature, so the script does nothing
 #      and invokes no C compiler. Reviewed 2026-12-15.
 ash
+
+# proc-macro2, quote: pulled in by the windows crate's proc macros (windows-implement).
+#      Their build scripts only probe the compiler and emit `cargo:rustc-cfg` and
+#      `rustc-check-cfg` lines. They compile no native code and link nothing.
+#      Reviewed 2026-12-15.
+proc-macro2
+quote

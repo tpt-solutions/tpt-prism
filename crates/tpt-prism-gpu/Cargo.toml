@@ -40,3 +40,16 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# DX12 bindings are generated upstream by Microsoft's windows-rs (MIT OR Apache-2.0,
+# no build script). Only the Win32 modules used by the backend are enabled.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

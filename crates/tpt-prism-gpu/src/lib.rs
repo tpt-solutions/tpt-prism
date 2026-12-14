@@ -16,6 +16,9 @@
 
 pub mod shaders;
 
+#[cfg(windows)]
+pub mod dx12;
+
 #[cfg(any(windows, target_os = "linux"))]
 pub mod vulkan;
 
