@@ -7,6 +7,16 @@ All notable changes to tpt-prism are recorded here. The format follows
 
 ### Added
 
+- Vulkan backend in `tpt-prism-gpu` (via `ash`, runtime-loaded): device bootstrap, Win32, X11 and
+  Wayland surfaces, swapchain creation and recreation, and command recording. Verified on
+  Windows (Intel Iris Xe) with clear, triangle and textured-quad examples. Linux code is
+  compile-checked only.
+- Embedded compiled shaders (`include_bytes!`): triangle and textured-quad, SPIR-V and DXIL.
+- `UniformBuffer` rounds sizes to 256 bytes; `Mat4` with a depth [0,1] perspective matrix.
+- Texture staging buffers are aligned to 512 bytes.
+- Swapchain `submit` step: `Frame<Acquired>::submit` produces `Frame<Rendered>`.
+- Build-script allowlist (`scripts/build-script-allowlist.txt`) for `ash`, whose build script is a no-op without the `linked` feature.
+
 - Cargo workspace with five layer crates (`tpt-prism-surface`, `-pipeline`,
   `-command`, `-image`, `-contracts`) and the `tpt-prism` umbrella crate.
 - Dual licence `MIT OR Apache-2.0` with `LICENSE-MIT` and `LICENSE-APACHE`.

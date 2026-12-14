@@ -52,7 +52,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Core types (spec 3.1, 2.4.1)**
 - [ ] Define raw window and display handle input (`raw-window-handle`, checked for MIT or permissive licence) (own `WindowHandle` enum defined instead; `raw-window-handle` not adopted yet)
-- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12
+- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan on Windows verified; Linux compile-checked only; Metal and DX12 not started)
 - [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (handle validation done; platform creation pending)
 - [ ] Implement `Swapchain` creation and recreation (backend-agnostic layer done over `SwapchainBackend`; platform backends pending)
 - [x] Implement `PresentMode`: `VSync`, `Immediate`, `Mailbox`
@@ -63,7 +63,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Confirm no hidden frame pacing or automatic resize logic (spec 2.5)
 
 **Milestone**
-- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS
+- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS (Vulkan on Windows verified at 60 fps; Linux unrun; macOS not started)
 
 ---
 
@@ -76,8 +76,8 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Shader pipeline (spec 2.3)**
 - [x] Write a build script or documented command that compiles shaders offline to SPIR-V, MSL and DXIL (documented in `CONTRIBUTING.md`; no shaders written yet)
-- [ ] Commit compiled shader binaries to the repo
-- [ ] Embed shader bytes with `include_bytes!` (the `Shader` type takes `&'static [u8]`; no shader is embedded yet)
+- [x] Commit compiled shader binaries to the repo (`shaders/compiled/`: SPIR-V and DXIL)
+- [x] Embed shader bytes with `include_bytes!` (`crates/tpt-prism-gpu/src/shaders.rs`; MSL slots empty until a macOS build)
 - [x] Verify the shader pipeline adds no runtime compiler dependency (`scripts/check-policy.sh` rejects `naga`)
 
 **Graphics pipeline (spec 2.4.1, 3.2)**
@@ -101,7 +101,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Add the Kani harness job to CI
 
 **Milestone**
-- [ ] Render a static, untextured, coloured triangle to the screen on all three backends
+- [ ] Render a static, untextured, coloured triangle to the screen on all three backends (Vulkan on Windows verified; Metal and DX12 pending)
 
 ---
 
@@ -120,10 +120,10 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Shader binding**
 - [x] Add descriptor or binding model for sampled textures (`BindGroupLayout` / `BindGroup`, checked at construction; `bind_group` recorded)
-- [ ] Update the offline shader pipeline for texture sampling
+- [x] Update the offline shader pipeline for texture sampling (`shaders/src/textured.*`, set 0 uniform and set 1 texture plus sampler)
 
 **Milestone**
-- [ ] Render a textured 2D quad from a PNG loaded from disk
+- [ ] Render a textured 2D quad from a PNG loaded from disk (Vulkan on Windows renders a generated checkerboard; PNG loading not yet implemented)
 
 ---
 
