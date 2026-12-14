@@ -1,0 +1,1149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 TPT Solutions
+
+//! Vulkan device bootstrap, host-visible memory and resource registration.
+//!
+//! The device owns one host-visible, coherent memory block. Every
+//! [`StorageBuffer`] and [`Texture`] allocated from [`VulkanMemory`] is a
+//! sub-range of that block. A native `VkBuffer` or `VkImage` is created for the
+//! range on registration and bound at its offset. Ranges never overlap, so
+//! resources never alias.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::rc::Rc;
+
+use ash::{khr, vk, Device as AshDevice, Entry, Instance};
+use tpt_prism_image::memory::{
+    Allocation, Bounds, GpuMemory, MemoryError, RangeAllocator, StorageBuffer,
+};
+use tpt_prism_image::{Format, Texture, TEXTURE_ALIGNMENT};
+use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
+use tpt_prism_pipeline::{
+    AttachmentDesc, BlendState, CompareOp, CullMode, FrontFace, GraphicsPipeline, LoadOp,
+    RenderPass, StencilOp, StoreOp, VertexFormat,
+};
+use tpt_prism_surface::WindowHandle;
+
+use crate::GpuError;
+
+/// Maps a native call failure to [`GpuError::Native`].
+pub(crate) fn native(call: &'static str) -> impl Fn(vk::Result) -> GpuError {
+    move |result| GpuError::Native {
+        call,
+        code: result.as_raw(),
+    }
+}
+
+/// A render pass known to the device.
+pub(crate) struct RenderPassEntry {
+    pub(crate) render_pass: vk::RenderPass,
+    pub(crate) clear: [f32; 4],
+    pub(crate) color_count: usize,
+    pub(crate) attachment_count: usize,
+}
+
+/// A pipeline known to the device.
+pub(crate) struct PipelineEntry {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) layout: vk::PipelineLayout,
+}
+
+/// A texture known to the device.
+pub(crate) struct ImageEntry {
+    pub(crate) image: vk::Image,
+    pub(crate) view: vk::ImageView,
+    pub(crate) desc: tpt_prism_image::TextureDesc,
+}
+
+/// Native objects, keyed by the ids and allocation ranges that commands use.
+#[derive(Default)]
+pub(crate) struct Registry {
+    pub(crate) render_passes: HashMap<u64, RenderPassEntry>,
+    pub(crate) pipelines: HashMap<u64, PipelineEntry>,
+    /// Keyed by allocation `(offset, size)`.
+    pub(crate) buffers: HashMap<(u64, u64), vk::Buffer>,
+    /// Keyed by allocation `(offset, size)`.
+    pub(crate) images: HashMap<(u64, u64), ImageEntry>,
+    pub(crate) bind_groups: HashMap<u64, vk::DescriptorSet>,
+    /// Descriptor set layouts created for pipelines and bind groups, destroyed with the device.
+    pub(crate) set_layouts: Vec<vk::DescriptorSetLayout>,
+}
+
+/// The host-visible memory block that backs all device resources.
+pub(crate) struct MemoryBlock {
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) memory_type: u32,
+    pub(crate) mapped: *mut u8,
+    pub(crate) ranges: RefCell<RangeAllocator>,
+}
+
+/// Handle to the device memory block. Implements [`GpuMemory`].
+#[derive(Clone)]
+pub struct VulkanMemory(pub(crate) Rc<MemoryBlock>);
+
+impl GpuMemory for VulkanMemory {
+    fn allocate(&mut self, size: u64, alignment: u64) -> Result<Allocation, MemoryError> {
+        self.0.ranges.borrow_mut().allocate(size, alignment)
+    }
+
+    fn free(&mut self, allocation: Allocation) {
+        self.0.ranges.borrow_mut().free(allocation);
+    }
+
+    fn map(&mut self, allocation: &Allocation) -> Result<&mut [u8], MemoryError> {
+        if !self.0.ranges.borrow().contains(allocation) {
+            return Err(MemoryError::UnknownAllocation);
+        }
+        // SAFETY: `mapped` points at a live mapping of `capacity` bytes, and the
+        // allocation is live, so the range lies inside the mapping and is not
+        // handed out twice through this allocator.
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(
+                self.0.mapped.add(allocation.offset() as usize),
+                allocation.size() as usize,
+            )
+        })
+    }
+
+    fn bounds(&self) -> Bounds {
+        self.0.ranges.borrow().bounds()
+    }
+}
+
+/// A Vulkan device bound to one window.
+pub struct Device {
+    // Kept alive so the loader library stays loaded while the instance exists.
+    #[allow(dead_code)]
+    pub(crate) entry: Entry,
+    pub(crate) instance: Instance,
+    pub(crate) surface_loader: khr::surface::Instance,
+    pub(crate) swapchain_loader: khr::swapchain::Device,
+    pub(crate) physical: vk::PhysicalDevice,
+    pub(crate) device: AshDevice,
+    pub(crate) queue: vk::Queue,
+    pub(crate) surface: vk::SurfaceKHR,
+    pub(crate) command_pool: vk::CommandPool,
+    pub(crate) descriptor_pool: vk::DescriptorPool,
+    pub(crate) sampler: vk::Sampler,
+    pub(crate) memory: Rc<MemoryBlock>,
+    pub(crate) registry: RefCell<Registry>,
+}
+
+fn vk_format(format: Format) -> vk::Format {
+    match format {
+        Format::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        Format::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        Format::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        Format::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        Format::Depth32Float => vk::Format::D32_SFLOAT,
+        Format::Depth24UnormStencil8 => vk::Format::D24_UNORM_S8_UINT,
+    }
+}
+
+fn vk_vertex_format(format: VertexFormat) -> vk::Format {
+    match format {
+        VertexFormat::Float32 => vk::Format::R32_SFLOAT,
+        VertexFormat::Float32x2 => vk::Format::R32G32_SFLOAT,
+        VertexFormat::Float32x3 => vk::Format::R32G32B32_SFLOAT,
+        VertexFormat::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
+        VertexFormat::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
+fn vk_compare(op: CompareOp) -> vk::CompareOp {
+    match op {
+        CompareOp::Never => vk::CompareOp::NEVER,
+        CompareOp::Less => vk::CompareOp::LESS,
+        CompareOp::LessEqual => vk::CompareOp::LESS_OR_EQUAL,
+        CompareOp::Equal => vk::CompareOp::EQUAL,
+        CompareOp::NotEqual => vk::CompareOp::NOT_EQUAL,
+        CompareOp::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        CompareOp::Greater => vk::CompareOp::GREATER,
+        CompareOp::Always => vk::CompareOp::ALWAYS,
+    }
+}
+
+fn vk_stencil_op(op: StencilOp) -> vk::StencilOp {
+    match op {
+        StencilOp::Keep => vk::StencilOp::KEEP,
+        StencilOp::Zero => vk::StencilOp::ZERO,
+        StencilOp::Replace => vk::StencilOp::REPLACE,
+        StencilOp::IncrementClamp => vk::StencilOp::INCREMENT_AND_CLAMP,
+        StencilOp::DecrementClamp => vk::StencilOp::DECREMENT_AND_CLAMP,
+        StencilOp::Invert => vk::StencilOp::INVERT,
+    }
+}
+
+fn descriptor_type(ty: BindingType) -> vk::DescriptorType {
+    match ty {
+        BindingType::SampledTexture => vk::DescriptorType::SAMPLED_IMAGE,
+        BindingType::Sampler => vk::DescriptorType::SAMPLER,
+        BindingType::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
+    }
+}
+
+impl Device {
+    /// Creates a device that presents to `window`, with a memory block of
+    /// `memory_bytes`.
+    ///
+    /// # Errors
+    /// Fails if the loader is missing, no adapter can present to the window,
+    /// or the window kind is not supported on this platform yet.
+    pub fn new(window: WindowHandle, memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
+        // SAFETY: loading the system loader library has no preconditions beyond
+        // the library being a Vulkan loader; failure is returned as an error.
+        let entry = unsafe { Entry::load() }.map_err(|e| GpuError::Loader(e.to_string()))?;
+
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"tpt-prism")
+            .api_version(vk::API_VERSION_1_1);
+        let window_ext = match window {
+            WindowHandle::Win32 { .. } => khr::win32_surface::NAME,
+            WindowHandle::Xlib { .. } => khr::xlib_surface::NAME,
+            WindowHandle::Wayland { .. } => khr::wayland_surface::NAME,
+            WindowHandle::AppKit { .. } => {
+                return Err(GpuError::Unsupported(
+                    "Vulkan on macOS (use the Metal backend)",
+                ));
+            }
+        };
+        let instance_exts = [khr::surface::NAME.as_ptr(), window_ext.as_ptr()];
+        let instance_info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&instance_exts);
+        // SAFETY: `instance_info` and everything it points to live across the call.
+        let instance = unsafe { entry.create_instance(&instance_info, None) }
+            .map_err(native("vkCreateInstance"))?;
+
+        let surface_loader = khr::surface::Instance::new(&entry, &instance);
+        // SAFETY: the handles were validated as non-zero by `tpt_prism_surface::Surface`,
+        // and the caller guarantees they name live platform objects.
+        let surface = unsafe {
+            match window {
+                WindowHandle::Win32 { hwnd, hinstance } => {
+                    let loader = khr::win32_surface::Instance::new(&entry, &instance);
+                    let info = vk::Win32SurfaceCreateInfoKHR::default()
+                        .hinstance(hinstance as vk::HINSTANCE)
+                        .hwnd(hwnd as vk::HWND);
+                    loader.create_win32_surface(&info, None)
+                }
+                WindowHandle::Xlib { window, display } => {
+                    let loader = khr::xlib_surface::Instance::new(&entry, &instance);
+                    let info = vk::XlibSurfaceCreateInfoKHR::default()
+                        .dpy(display as *mut vk::Display)
+                        .window(window as vk::Window);
+                    loader.create_xlib_surface(&info, None)
+                }
+                WindowHandle::Wayland { surface, display } => {
+                    let loader = khr::wayland_surface::Instance::new(&entry, &instance);
+                    let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                        .display(display as *mut vk::wl_display)
+                        .surface(surface as *mut vk::wl_surface);
+                    loader.create_wayland_surface(&info, None)
+                }
+                WindowHandle::AppKit { .. } => unreachable!("rejected above"),
+            }
+        }
+        .map_err(native("vkCreate*SurfaceKHR"))?;
+
+        // SAFETY: the instance is valid for the lifetime of this call.
+        let physicals = unsafe { instance.enumerate_physical_devices() }
+            .map_err(native("vkEnumeratePhysicalDevices"))?;
+        let mut best: Option<(i32, vk::PhysicalDevice, u32)> = None;
+        for pd in physicals {
+            // SAFETY: `pd` was returned by this instance.
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+            let props = unsafe { instance.get_physical_device_properties(pd) };
+            for (index, family) in families.iter().enumerate() {
+                let graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+                // SAFETY: `pd` and `surface` belong to this instance.
+                let present = unsafe {
+                    surface_loader.get_physical_device_surface_support(pd, index as u32, surface)
+                }
+                .unwrap_or(false);
+                if graphics && present {
+                    let score = match props.device_type {
+                        vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                        vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                        _ => 1,
+                    };
+                    if best.is_none_or(|(s, _, _)| score > s) {
+                        best = Some((score, pd, index as u32));
+                    }
+                    break;
+                }
+            }
+        }
+        let (_, physical, queue_family) = best.ok_or(GpuError::NoSuitableAdapter)?;
+
+        let priorities = [1.0f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities);
+        let device_exts = [khr::swapchain::NAME.as_ptr()];
+        let device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&queue_info))
+            .enabled_extension_names(&device_exts);
+        // SAFETY: `physical` came from this instance and the info outlives the call.
+        let device = unsafe { instance.create_device(physical, &device_info, None) }
+            .map_err(native("vkCreateDevice"))?;
+        // SAFETY: the family index was checked above for this physical device.
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        // SAFETY: the device is valid and the info is complete.
+        let command_pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(native("vkCreateCommandPool"))?;
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 64,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 64,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: 64,
+            },
+        ];
+        let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(128)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: as above.
+        let descriptor_pool = unsafe { device.create_descriptor_pool(&descriptor_pool_info, None) }
+            .map_err(native("vkCreateDescriptorPool"))?;
+
+        // Linear filtering, clamp-to-edge, and only mip 0 (see `Sampler`).
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(0.0);
+        // SAFETY: as above.
+        let sampler = unsafe { device.create_sampler(&sampler_info, None) }
+            .map_err(native("vkCreateSampler"))?;
+
+        // Choose a host-visible, coherent memory type that the probe buffer accepts.
+        let probe_info = vk::BufferCreateInfo::default()
+            .size(64)
+            .usage(
+                vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: as above; the probe is destroyed before returning.
+        let probe =
+            unsafe { device.create_buffer(&probe_info, None) }.map_err(native("vkCreateBuffer"))?;
+        // SAFETY: `probe` is a valid buffer.
+        let type_bits = unsafe { device.get_buffer_memory_requirements(probe) }.memory_type_bits;
+        unsafe { device.destroy_buffer(probe, None) };
+        // SAFETY: `physical` is valid for this instance.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let memory_type = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                type_bits & (1 << i) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(wanted)
+            })
+            .ok_or(GpuError::Binding("no host-visible coherent memory type"))?;
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(memory_bytes)
+            .memory_type_index(memory_type);
+        // SAFETY: the memory type was chosen from this device's properties.
+        let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+            .map_err(native("vkAllocateMemory"))?;
+        // SAFETY: the whole block is host visible and not yet mapped.
+        let mapped =
+            unsafe { device.map_memory(memory, 0, memory_bytes, vk::MemoryMapFlags::empty()) }
+                .map_err(native("vkMapMemory"))? as *mut u8;
+
+        let memory = Rc::new(MemoryBlock {
+            memory,
+            memory_type,
+            mapped,
+            ranges: RefCell::new(RangeAllocator::new(memory_bytes)),
+        });
+
+        Ok(Rc::new(Device {
+            entry,
+            instance,
+            surface_loader,
+            swapchain_loader,
+            physical,
+            device,
+            queue,
+            surface,
+            command_pool,
+            descriptor_pool,
+            sampler,
+            memory,
+            registry: RefCell::new(Registry::default()),
+        }))
+    }
+
+    /// A handle to the device memory block. Allocate buffers and textures from it.
+    pub fn memory(&self) -> VulkanMemory {
+        VulkanMemory(self.memory.clone())
+    }
+
+    /// Registers a render pass so pipelines and framebuffers can use it.
+    ///
+    /// # Errors
+    /// Fails if the native call fails.
+    pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
+        let desc = pass.desc();
+        let mut attachments = Vec::new();
+        for color in &desc.color_attachments {
+            attachments.push(attachment_description(color, false));
+        }
+        if let Some(depth) = &desc.depth_attachment {
+            attachments.push(attachment_description(depth, true));
+        }
+        let color_refs: Vec<vk::AttachmentReference> = (0..desc.color_attachments.len())
+            .map(|i| vk::AttachmentReference {
+                attachment: i as u32,
+                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            })
+            .collect();
+        let depth_ref = vk::AttachmentReference {
+            attachment: desc.color_attachments.len() as u32,
+            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        };
+        let mut subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs);
+        if desc.depth_attachment.is_some() {
+            subpass = subpass.depth_stencil_attachment(&depth_ref);
+        }
+        // Wait for the presentation engine before writing the attachments.
+        let dependency = vk::SubpassDependency {
+            src_subpass: vk::SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ..Default::default()
+        };
+        let info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(std::slice::from_ref(&subpass))
+            .dependencies(std::slice::from_ref(&dependency));
+        // SAFETY: all referenced slices outlive the call.
+        let render_pass = unsafe { self.device.create_render_pass(&info, None) }
+            .map_err(native("vkCreateRenderPass"))?;
+        self.registry.borrow_mut().render_passes.insert(
+            pass.id(),
+            RenderPassEntry {
+                render_pass,
+                clear: desc.clear_color,
+                color_count: desc.color_attachments.len(),
+                attachment_count: attachments.len(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Registers a storage buffer's range with the device.
+    ///
+    /// # Errors
+    /// Fails if the range does not satisfy the driver's alignment or size needs.
+    pub fn register_buffer(&self, buffer: &StorageBuffer) -> Result<(), GpuError> {
+        let allocation = buffer.allocation();
+        let key = (allocation.offset(), allocation.size());
+        if self.registry.borrow().buffers.contains_key(&key) {
+            return Ok(());
+        }
+        let info = vk::BufferCreateInfo::default()
+            .size(allocation.size())
+            .usage(
+                vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: the info is complete.
+        let vk_buffer =
+            unsafe { self.device.create_buffer(&info, None) }.map_err(native("vkCreateBuffer"))?;
+        // SAFETY: `vk_buffer` is valid.
+        let req = unsafe { self.device.get_buffer_memory_requirements(vk_buffer) };
+        self.check_binding(&req, allocation, buffer.alignment())?;
+        // SAFETY: the range was checked against the requirements and is exclusively
+        // owned by this buffer (ranges never overlap).
+        unsafe {
+            self.device
+                .bind_buffer_memory(vk_buffer, self.memory.memory, allocation.offset())
+        }
+        .map_err(native("vkBindBufferMemory"))?;
+        self.registry.borrow_mut().buffers.insert(key, vk_buffer);
+        Ok(())
+    }
+
+    /// Checks that `allocation` can hold a resource with `req`.
+    fn check_binding(
+        &self,
+        req: &vk::MemoryRequirements,
+        allocation: Allocation,
+        min_alignment: u64,
+    ) -> Result<(), GpuError> {
+        if req.memory_type_bits & (1 << self.memory.memory_type) == 0 {
+            return Err(GpuError::Binding(
+                "memory type not usable for this resource",
+            ));
+        }
+        if allocation.offset() % req.alignment != 0 || allocation.offset() % min_alignment != 0 {
+            return Err(GpuError::Binding(
+                "allocation offset violates driver alignment",
+            ));
+        }
+        if req.size > allocation.size() {
+            return Err(GpuError::Binding(
+                "allocation is smaller than the driver requires",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers a texture: creates the image in its allocation and a full view.
+    ///
+    /// # Errors
+    /// Fails if the texture does not fit the driver's requirements.
+    pub fn register_texture(&self, texture: &Texture) -> Result<(), GpuError> {
+        let allocation = texture.allocation();
+        let key = (allocation.offset(), allocation.size());
+        let desc = texture.desc();
+        if self.registry.borrow().images.contains_key(&key) {
+            return Ok(());
+        }
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format(desc.format))
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: the info is complete.
+        let image =
+            unsafe { self.device.create_image(&info, None) }.map_err(native("vkCreateImage"))?;
+        // SAFETY: `image` is valid.
+        let req = unsafe { self.device.get_image_memory_requirements(image) };
+        self.check_binding(&req, allocation, TEXTURE_ALIGNMENT)?;
+        // SAFETY: the range was checked against the requirements and is exclusively owned.
+        unsafe {
+            self.device
+                .bind_image_memory(image, self.memory.memory, allocation.offset())
+        }
+        .map_err(native("vkBindImageMemory"))?;
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(if desc.array_layers > 1 {
+                vk::ImageViewType::TYPE_2D_ARRAY
+            } else {
+                vk::ImageViewType::TYPE_2D
+            })
+            .format(vk_format(desc.format))
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: desc.mip_levels,
+                base_array_layer: 0,
+                layer_count: desc.array_layers,
+            });
+        // SAFETY: `image` is valid and bound.
+        let view = unsafe { self.device.create_image_view(&view_info, None) }
+            .map_err(native("vkCreateImageView"))?;
+        self.registry
+            .borrow_mut()
+            .images
+            .insert(key, ImageEntry { image, view, desc });
+        Ok(())
+    }
+
+    /// Uploads mip 0 of `texture` from `staging`, then leaves the texture ready for sampling.
+    ///
+    /// `staging` must already hold the texels row by row, tightly packed, for
+    /// all array layers. Only mip 0 is written; the sampler reads mip 0 only.
+    ///
+    /// # Errors
+    /// Fails if the texture or the staging buffer is not registered.
+    pub fn upload_texture(
+        &self,
+        texture: &Texture,
+        staging: &StorageBuffer,
+    ) -> Result<(), GpuError> {
+        let image_key = (texture.allocation().offset(), texture.allocation().size());
+        let buffer_key = (staging.allocation().offset(), staging.allocation().size());
+        let (image, desc) = {
+            let reg = self.registry.borrow();
+            let entry = reg
+                .images
+                .get(&image_key)
+                .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+            let buffer = *reg
+                .buffers
+                .get(&buffer_key)
+                .ok_or(GpuError::NotRegistered {
+                    kind: "staging buffer",
+                })?;
+            (entry.image, (entry.desc, buffer))
+        };
+        let (desc, staging_buffer) = desc;
+        let all_layers = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: desc.mip_levels,
+            base_array_layer: 0,
+            layer_count: desc.array_layers,
+        };
+        let to_transfer = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(all_layers);
+        let to_sampled = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(all_layers);
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: desc.array_layers,
+            })
+            .image_extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            });
+        self.one_time_commands(|cb| unsafe {
+            // SAFETY: `cb` is recording; every handle is valid for this device.
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_transfer],
+            );
+            self.device.cmd_copy_buffer_to_image(
+                cb,
+                staging_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[copy],
+            );
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_sampled],
+            );
+        })
+    }
+
+    /// Records and runs one command buffer, waiting for it to finish.
+    pub(crate) fn one_time_commands(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<(), GpuError> {
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool belongs to this device and queue family.
+        let cb = unsafe { self.device.allocate_command_buffers(&alloc) }
+            .map_err(native("vkAllocateCommandBuffers"))?[0];
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` was just allocated and is not in use.
+        unsafe { self.device.begin_command_buffer(cb, &begin) }
+            .map_err(native("vkBeginCommandBuffer"))?;
+        record(cb);
+        // SAFETY: recording was begun above.
+        unsafe { self.device.end_command_buffer(cb) }.map_err(native("vkEndCommandBuffer"))?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+        // SAFETY: the queue and command buffer belong to this device.
+        unsafe {
+            self.device
+                .queue_submit(self.queue, std::slice::from_ref(&submit), vk::Fence::null())
+                .map_err(native("vkQueueSubmit"))?;
+            self.device
+                .queue_wait_idle(self.queue)
+                .map_err(native("vkQueueWaitIdle"))?;
+            self.device.free_command_buffers(self.command_pool, &[cb]);
+        }
+        Ok(())
+    }
+
+    /// Registers a graphics pipeline. Its render pass must already be registered.
+    ///
+    /// # Errors
+    /// Fails if the render pass is unknown or a native call fails.
+    pub fn register_pipeline(&self, pipeline: &GraphicsPipeline<'_>) -> Result<(), GpuError> {
+        let desc = pipeline.desc();
+        let (render_pass, color_count) = {
+            let reg = self.registry.borrow();
+            let rp = reg.render_passes.get(&pipeline.render_pass_id()).ok_or(
+                GpuError::NotRegistered {
+                    kind: "render pass",
+                },
+            )?;
+            (rp.render_pass, rp.color_count)
+        };
+
+        let vs = shader_module(&self.device, desc.vertex_shader.spirv, "vertex shader")?;
+        let fs = match shader_module(&self.device, desc.fragment_shader.spirv, "fragment shader") {
+            Ok(module) => module,
+            Err(e) => {
+                // SAFETY: `vs` was created above and is not used by anything else yet.
+                unsafe { self.device.destroy_shader_module(vs, None) };
+                return Err(e);
+            }
+        };
+
+        let mut set_layouts = Vec::new();
+        for layout in &desc.bind_group_layouts {
+            set_layouts.push(self.create_set_layout(layout)?);
+        }
+        let pipeline_layout_info =
+            vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        // SAFETY: the set layouts are valid for this device.
+        let layout = unsafe {
+            self.device
+                .create_pipeline_layout(&pipeline_layout_info, None)
+        }
+        .map_err(native("vkCreatePipelineLayout"))?;
+        self.registry.borrow_mut().set_layouts.extend(set_layouts);
+
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs)
+                .name(entry),
+        ];
+
+        let bindings: Vec<vk::VertexInputBindingDescription> = desc
+            .vertex_input
+            .bindings
+            .iter()
+            .map(|b| vk::VertexInputBindingDescription {
+                binding: b.binding,
+                stride: b.stride,
+                input_rate: vk::VertexInputRate::VERTEX,
+            })
+            .collect();
+        let attributes: Vec<vk::VertexInputAttributeDescription> = desc
+            .vertex_input
+            .attributes
+            .iter()
+            .map(|a| vk::VertexInputAttributeDescription {
+                location: a.location,
+                binding: a.binding,
+                format: vk_vertex_format(a.format),
+                offset: a.offset,
+            })
+            .collect();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+
+        let viewport = vk::Viewport {
+            x: desc.viewport.x,
+            y: desc.viewport.y,
+            width: desc.viewport.width,
+            height: desc.viewport.height,
+            min_depth: desc.viewport.min_depth,
+            max_depth: desc.viewport.max_depth,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: desc.scissor.x,
+                y: desc.scissor.y,
+            },
+            extent: vk::Extent2D {
+                width: desc.scissor.width,
+                height: desc.scissor.height,
+            },
+        };
+        let viewports = [viewport];
+        let scissors = [scissor];
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(&viewports)
+            .scissors(&scissors);
+
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(match desc.rasterization.cull_mode {
+                CullMode::None => vk::CullModeFlags::NONE,
+                CullMode::Front => vk::CullModeFlags::FRONT,
+                CullMode::Back => vk::CullModeFlags::BACK,
+            })
+            .front_face(match desc.rasterization.front_face {
+                FrontFace::Ccw => vk::FrontFace::COUNTER_CLOCKWISE,
+                FrontFace::Cw => vk::FrontFace::CLOCKWISE,
+            })
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        let blend_attachment = match desc.color_blend.blend {
+            BlendState::Disabled => vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(false),
+            BlendState::SourceOver => vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD),
+        };
+        let blend_attachments = vec![blend_attachment; color_count];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+
+        let depth_stencil = desc.depth_stencil.map(|ds| {
+            let face = ds.stencil.map(|s| vk::StencilOpState {
+                fail_op: vk_stencil_op(s.fail_op),
+                pass_op: vk_stencil_op(s.pass_op),
+                depth_fail_op: vk_stencil_op(s.depth_fail_op),
+                compare_op: vk_compare(s.compare),
+                compare_mask: 0xff,
+                write_mask: 0xff,
+                reference: 0,
+            });
+            let mut info = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(ds.depth_test)
+                .depth_write_enable(ds.depth_write)
+                .depth_compare_op(vk_compare(ds.depth_compare));
+            if let Some(face) = face {
+                info = info.stencil_test_enable(true).front(face).back(face);
+            }
+            info
+        });
+
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        if let Some(ds) = &depth_stencil {
+            info = info.depth_stencil_state(ds);
+        }
+
+        // SAFETY: every struct referenced by `info` lives until the call returns.
+        let created = unsafe {
+            self.device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                std::slice::from_ref(&info),
+                None,
+            )
+        };
+        // SAFETY: the shader modules are no longer needed once the pipeline is created
+        // (or creation failed).
+        unsafe {
+            self.device.destroy_shader_module(vs, None);
+            self.device.destroy_shader_module(fs, None);
+        }
+        let pipelines = created.map_err(|(_, r)| native("vkCreateGraphicsPipelines")(r))?;
+        self.registry.borrow_mut().pipelines.insert(
+            pipeline.id(),
+            PipelineEntry {
+                pipeline: pipelines[0],
+                layout,
+            },
+        );
+        Ok(())
+    }
+
+    fn create_set_layout(
+        &self,
+        layout: &BindGroupLayout,
+    ) -> Result<vk::DescriptorSetLayout, GpuError> {
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = layout
+            .entries()
+            .iter()
+            .map(|e| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(e.binding)
+                    .descriptor_type(descriptor_type(e.ty))
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL_GRAPHICS)
+            })
+            .collect();
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: the bindings slice lives across the call.
+        let set_layout = unsafe { self.device.create_descriptor_set_layout(&info, None) }
+            .map_err(native("vkCreateDescriptorSetLayout"))?;
+        self.registry.borrow_mut().set_layouts.push(set_layout);
+        Ok(set_layout)
+    }
+
+    /// Registers a bind group against its layout: allocates a descriptor set and
+    /// writes every resource into it.
+    ///
+    /// # Errors
+    /// Fails if a referenced buffer or texture is not registered, or if a view
+    /// is a sub-range of its texture (not supported yet).
+    pub fn register_bind_group(
+        &self,
+        group: &BindGroup<'_>,
+        layout: &BindGroupLayout,
+    ) -> Result<(), GpuError> {
+        let set_layout = self.create_set_layout(layout)?;
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(std::slice::from_ref(&set_layout));
+        // SAFETY: the pool and layout belong to this device.
+        let set = unsafe { self.device.allocate_descriptor_sets(&alloc) }
+            .map_err(native("vkAllocateDescriptorSets"))?[0];
+
+        enum Info {
+            Buffer(vk::DescriptorBufferInfo),
+            Image(vk::DescriptorImageInfo),
+        }
+        let reg = self.registry.borrow();
+        let mut writes = Vec::new();
+        let mut infos = Vec::new();
+        for (binding, resource) in group.resources() {
+            let (ty, info) = match resource {
+                BindingResource::UniformBuffer(allocation) => {
+                    let buffer = *reg
+                        .buffers
+                        .get(&(allocation.offset(), allocation.size()))
+                        .ok_or(GpuError::NotRegistered {
+                            kind: "uniform buffer",
+                        })?;
+                    (
+                        vk::DescriptorType::UNIFORM_BUFFER,
+                        Info::Buffer(vk::DescriptorBufferInfo {
+                            buffer,
+                            offset: 0,
+                            range: allocation.size(),
+                        }),
+                    )
+                }
+                BindingResource::SampledTexture(view) => {
+                    let texture = view.texture();
+                    let entry = reg
+                        .images
+                        .get(&(texture.allocation().offset(), texture.allocation().size()))
+                        .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+                    if view.range() != full_range(&texture.desc()) {
+                        return Err(GpuError::Unsupported("image views of a sub-range"));
+                    }
+                    (
+                        vk::DescriptorType::SAMPLED_IMAGE,
+                        Info::Image(vk::DescriptorImageInfo {
+                            sampler: vk::Sampler::null(),
+                            image_view: entry.view,
+                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        }),
+                    )
+                }
+                BindingResource::Sampler(_) => (
+                    vk::DescriptorType::SAMPLER,
+                    Info::Image(vk::DescriptorImageInfo {
+                        sampler: self.sampler,
+                        image_view: vk::ImageView::null(),
+                        image_layout: vk::ImageLayout::UNDEFINED,
+                    }),
+                ),
+            };
+            infos.push((*binding, ty, info));
+        }
+        for (binding, ty, info) in &infos {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(*binding)
+                .descriptor_type(*ty);
+            writes.push(match info {
+                Info::Buffer(b) => write.buffer_info(std::slice::from_ref(b)),
+                Info::Image(i) => write.image_info(std::slice::from_ref(i)),
+            });
+        }
+        // SAFETY: every info referenced by a write lives in `infos` until the call returns.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        drop(reg);
+        let mut reg = self.registry.borrow_mut();
+        reg.set_layouts.push(set_layout);
+        reg.bind_groups.insert(group.id(), set);
+        Ok(())
+    }
+
+    /// Native image and view for a registered texture, for presentation tests and tooling.
+    pub fn texture_view(&self, texture: &Texture) -> Option<vk::ImageView> {
+        self.registry
+            .borrow()
+            .images
+            .get(&(texture.allocation().offset(), texture.allocation().size()))
+            .map(|e| e.view)
+    }
+
+    /// The Vulkan instance, for tools that need the loader handles.
+    pub fn instance_handle(&self) -> vk::Instance {
+        self.instance.handle()
+    }
+
+    /// Name of the physical device, for diagnostics.
+    pub fn adapter_name(&self) -> String {
+        // SAFETY: `physical` belongs to this instance.
+        let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        // SAFETY: the driver guarantees a NUL-terminated name.
+        unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn full_range(desc: &tpt_prism_image::TextureDesc) -> tpt_prism_image::SubresourceRange {
+    tpt_prism_image::SubresourceRange {
+        base_mip: 0,
+        mip_count: desc.mip_levels,
+        base_layer: 0,
+        layer_count: desc.array_layers,
+    }
+}
+
+fn attachment_description(attachment: &AttachmentDesc, depth: bool) -> vk::AttachmentDescription {
+    let load = match attachment.load_op {
+        LoadOp::Clear => vk::AttachmentLoadOp::CLEAR,
+        LoadOp::Load => vk::AttachmentLoadOp::LOAD,
+        LoadOp::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+    };
+    let store = match attachment.store_op {
+        StoreOp::Store => vk::AttachmentStoreOp::STORE,
+        StoreOp::DontCare => vk::AttachmentStoreOp::DONT_CARE,
+    };
+    let final_layout = if depth {
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    } else {
+        // Colour attachments are presented, so they end in the presentation layout.
+        vk::ImageLayout::PRESENT_SRC_KHR
+    };
+    vk::AttachmentDescription::default()
+        .format(vk_format(attachment.format))
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(load)
+        .store_op(store)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(if attachment.load_op == LoadOp::Load {
+            final_layout
+        } else {
+            vk::ImageLayout::UNDEFINED
+        })
+        .final_layout(final_layout)
+}
+
+fn shader_module(
+    device: &AshDevice,
+    spirv: &[u8],
+    what: &'static str,
+) -> Result<vk::ShaderModule, GpuError> {
+    if spirv.is_empty() {
+        return Err(GpuError::Unsupported(what));
+    }
+    let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+        .map_err(|_| GpuError::Binding("shader bytes are not valid SPIR-V"))?;
+    let info = vk::ShaderModuleCreateInfo::default().code(&words);
+    // SAFETY: `words` is valid SPIR-V and lives across the call.
+    unsafe { device.create_shader_module(&info, None) }.map_err(native("vkCreateShaderModule"))
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: the device is idle before anything is destroyed, and every handle
+        // below was created by this device and is destroyed exactly once.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            let reg = self.registry.get_mut();
+            for (_, rp) in reg.render_passes.drain() {
+                self.device.destroy_render_pass(rp.render_pass, None);
+            }
+            for (_, p) in reg.pipelines.drain() {
+                self.device.destroy_pipeline(p.pipeline, None);
+                self.device.destroy_pipeline_layout(p.layout, None);
+            }
+            for (_, image) in reg.images.drain() {
+                self.device.destroy_image_view(image.view, None);
+                self.device.destroy_image(image.image, None);
+            }
+            for (_, buffer) in reg.buffers.drain() {
+                self.device.destroy_buffer(buffer, None);
+            }
+            for layout in reg.set_layouts.drain(..) {
+                self.device.destroy_descriptor_set_layout(layout, None);
+            }
+            self.device.destroy_sampler(self.sampler, None);
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device.destroy_command_pool(self.command_pool, None);
+            self.device.unmap_memory(self.memory.memory);
+            self.device.free_memory(self.memory.memory, None);
+            self.device.destroy_device(None);
+            self.surface_loader.destroy_surface(self.surface, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

@@ -1,0 +1,42 @@
+# Copyright (c) 2026 TPT Solutions
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "tpt-prism-gpu"
+description = "Native GPU backends for tpt-prism: Vulkan, DX12 and Metal device bootstrap, swapchains and command execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }
+tpt-prism-image = { path = "../tpt-prism-image", version = "0.1.0" }
+tpt-prism-surface = { path = "../tpt-prism-surface", version = "0.1.0" }
+tpt-prism-pipeline = { path = "../tpt-prism-pipeline", version = "0.1.0" }
+tpt-prism-command = { path = "../tpt-prism-command", version = "0.1.0" }
+
+# Vulkan bindings are generated upstream from vk.xml and committed in the crate.
+# The crate has no build script and needs no C toolchain; it loads the loader at runtime.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ash = "0.38"
+
+# FFI requires unsafe code. This is the only crate that allows it; every other
+# crate keeps `unsafe_code = "deny"` from the workspace.
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Examples open a plain Win32 window with the raw bindings (MIT OR Apache-2.0, no build script).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

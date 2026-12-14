@@ -9,6 +9,7 @@ members = [
     "crates/tpt-prism-surface",
     "crates/tpt-prism-pipeline",
     "crates/tpt-prism-command",
+    "crates/tpt-prism-gpu",
     "crates/tpt-prism",
 ]
 
