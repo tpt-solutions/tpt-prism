@@ -84,6 +84,9 @@ pub struct RenderPassDesc {
     pub dependencies: Vec<SubpassDependency>,
     /// Colour cleared by `LoadOp::Clear` attachments, RGBA. Defaults to transparent black.
     pub clear_color: [f32; 4],
+    /// Depth cleared by a `LoadOp::Clear` depth attachment. Defaults to 0.0, which
+    /// is the near plane for depth in [0, 1]; set 1.0 for standard depth testing.
+    pub clear_depth: f32,
 }
 
 /// Errors from pipeline and pass creation.

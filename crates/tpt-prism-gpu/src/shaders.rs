@@ -33,6 +33,14 @@ pub const TEXTURED_VERTEX: Shader = Shader {
     dxil: include_bytes!("../../../shaders/compiled/textured.vs.dxil"),
 };
 
+/// Cube, vertex stage. Uniform camera at set 0 binding 0. Attributes: `vec3`
+/// position at location 0, `vec2` uv at location 1.
+pub const CUBE_VERTEX: Shader = Shader {
+    spirv: include_bytes!("../../../shaders/compiled/cube.vert.spv"),
+    msl: &[],
+    dxil: include_bytes!("../../../shaders/compiled/cube.vs.dxil"),
+};
+
 /// Textured quad, fragment stage. Texture at set 1 binding 1, sampler at set 1
 /// binding 2.
 pub const TEXTURED_FRAGMENT: Shader = Shader {

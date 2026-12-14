@@ -14,8 +14,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16_UINT,
-    DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, IDXGISwapChain3, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -35,12 +35,74 @@ pub struct Dx12Swapchain {
     rtv_heap: ID3D12DescriptorHeap,
     rtv_increment: u32,
     buffers: Vec<ID3D12Resource>,
+    /// Depth buffer sized to the back buffers, in `DEPTH_WRITE` state.
+    depth: ID3D12Resource,
+    /// Heap holding the single depth-stencil view of `depth`.
+    dsv_heap: ID3D12DescriptorHeap,
     format: DXGI_FORMAT,
     sync_interval: u32,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     /// Fence value the last submission signals; waited on before reuse.
     last_submitted: u64,
+}
+
+/// Creates the depth buffer and writes its depth-stencil view into `dsv_heap` slot 0.
+fn create_depth(
+    device: &Dx12Device,
+    dsv_heap: &ID3D12DescriptorHeap,
+    width: u32,
+    height: u32,
+) -> Result<ID3D12Resource, GpuError> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width as u64,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let clear = D3D12_CLEAR_VALUE {
+        Format: DXGI_FORMAT_D32_FLOAT,
+        Anonymous: D3D12_CLEAR_VALUE_0 {
+            DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                Depth: 1.0,
+                Stencil: 0,
+            },
+        },
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: the descriptions are complete; the out pointer is valid.
+    unsafe {
+        device.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            Some(&clear),
+            &mut resource,
+        )
+    }
+    .map_err(hr("CreateCommittedResource (depth buffer)"))?;
+    let resource = resource.ok_or(GpuError::Unsupported("driver returned no depth buffer"))?;
+    // SAFETY: the resource and heap are alive; the view goes in slot 0 of a one-slot heap.
+    unsafe {
+        device
+            .device
+            .CreateDepthStencilView(&resource, None, cpu_handle(dsv_heap, 0, 0))
+    };
+    Ok(resource)
 }
 
 fn sync_interval(mode: PresentMode) -> u32 {
@@ -139,6 +201,18 @@ impl Dx12Swapchain {
         };
         let buffers = create_targets(&swapchain, &device, &rtv_heap, rtv_increment)?;
 
+        let dsv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: the description is complete.
+        let dsv_heap: ID3D12DescriptorHeap =
+            unsafe { device.device.CreateDescriptorHeap(&dsv_desc) }
+                .map_err(hr("CreateDescriptorHeap (DSV)"))?;
+        let depth = create_depth(&device, &dsv_heap, desc.width, desc.height)?;
+
         // SAFETY: the device is alive; allocator and list are created on it.
         let allocator: ID3D12CommandAllocator = unsafe {
             device
@@ -165,6 +239,8 @@ impl Dx12Swapchain {
             rtv_heap,
             rtv_increment,
             buffers,
+            depth,
+            dsv_heap,
             format,
             sync_interval: sync_interval(desc.present_mode),
             allocator,
@@ -200,7 +276,7 @@ impl Dx12Swapchain {
                             .ok_or(GpuError::NotRegistered {
                                 kind: "render pass",
                             })?;
-                    if entry.attachment_count != 1 || entry.format != self.format {
+                    if entry.color_count != 1 || entry.format != self.format {
                         return Err(GpuError::Unsupported(
                             "swapchain passes need one BGRA8 colour attachment",
                         ));
@@ -210,10 +286,23 @@ impl Dx12Swapchain {
                         D3D12_RESOURCE_STATE_PRESENT,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                     );
+                    let dsv = cpu_handle(&self.dsv_heap, 0, 0);
                     // SAFETY: the list is recording; the barrier is released after the call.
+                    // The depth buffer stays in DEPTH_WRITE, so it needs no barrier.
                     unsafe {
                         list.ResourceBarrier(std::slice::from_ref(&barrier));
-                        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                        if entry.has_depth {
+                            list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                            list.ClearDepthStencilView(
+                                dsv,
+                                D3D12_CLEAR_FLAG_DEPTH,
+                                entry.clear_depth,
+                                0,
+                                None,
+                            );
+                        } else {
+                            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                        }
                         list.ClearRenderTargetView(rtv, &entry.clear, None);
                     }
                     release_barrier(barrier);
@@ -419,6 +508,8 @@ impl SwapchainBackend for Dx12Swapchain {
             self.rtv_increment,
         )
         .map_err(backend_error("creating back buffer views"))?;
+        self.depth = create_depth(&self.device, &self.dsv_heap, desc.width, desc.height)
+            .map_err(backend_error("creating the depth buffer"))?;
         self.sync_interval = sync_interval(desc.present_mode);
         Ok(())
     }

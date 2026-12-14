@@ -25,10 +25,22 @@ pub struct VulkanSwapchain {
     in_flight: vk::Fence,
 }
 
+/// Depth format of the swapchain's depth buffer. Passes with a depth attachment must use it.
+const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+
+/// A depth buffer owned by the swapchain. It has its own device-local memory,
+/// because the device's shared block is host-visible.
+struct DepthTarget {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
+
 /// The driver objects that depend on the swapchain size and format.
 struct Chain {
     swapchain: vk::SwapchainKHR,
     views: Vec<vk::ImageView>,
+    depth: Option<DepthTarget>,
     format: vk::Format,
     extent: vk::Extent2D,
     present_mode: vk::PresentModeKHR,
@@ -44,6 +56,84 @@ fn vk_present_mode(mode: PresentMode) -> vk::PresentModeKHR {
 
 fn backend_error(what: &'static str) -> impl Fn(vk::Result) -> SurfaceError {
     move |_| SurfaceError::Backend(what)
+}
+
+/// Creates the depth buffer for a swapchain of `extent`.
+fn create_depth(device: &Device, extent: vk::Extent2D) -> Result<DepthTarget, GpuError> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(DEPTH_FORMAT)
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: the info is complete.
+    let image = unsafe { device.device.create_image(&info, None) }
+        .map_err(native("vkCreateImage (depth)"))?;
+    // SAFETY: `image` is valid.
+    let req = unsafe { device.device.get_image_memory_requirements(image) };
+    // SAFETY: the physical device belongs to this instance.
+    let props = unsafe {
+        device
+            .instance
+            .get_physical_device_memory_properties(device.physical)
+    };
+    let memory_type = (0..props.memory_type_count)
+        .find(|&i| {
+            req.memory_type_bits & (1 << i) != 0
+                && props.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .ok_or(GpuError::Binding(
+            "no device-local memory type for the depth buffer",
+        ))?;
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(memory_type);
+    // SAFETY: the memory type was chosen from this device's properties.
+    let memory = unsafe { device.device.allocate_memory(&alloc, None) }
+        .map_err(native("vkAllocateMemory (depth)"))?;
+    // SAFETY: the memory is fresh and at least `req.size` bytes.
+    unsafe { device.device.bind_image_memory(image, memory, 0) }
+        .map_err(native("vkBindImageMemory (depth)"))?;
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(DEPTH_FORMAT)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    // SAFETY: `image` is valid and bound.
+    let view = unsafe { device.device.create_image_view(&view_info, None) }
+        .map_err(native("vkCreateImageView (depth)"))?;
+    Ok(DepthTarget {
+        image,
+        memory,
+        view,
+    })
+}
+
+/// Destroys a depth buffer. The device must be idle.
+fn destroy_depth(device: &Device, depth: DepthTarget) {
+    // SAFETY: the caller made the device idle, so nothing references these.
+    unsafe {
+        device.device.destroy_image_view(depth.view, None);
+        device.device.destroy_image(depth.image, None);
+        device.device.free_memory(depth.memory, None);
+    }
 }
 
 /// Creates the swapchain and its image views. `old` is retired by the driver
@@ -151,9 +241,11 @@ fn build_chain(
                 .map_err(native("vkCreateImageView"))?,
         );
     }
+    let depth = create_depth(device, extent)?;
     Ok(Chain {
         swapchain,
         views,
+        depth: Some(depth),
         format: chosen.format,
         extent,
         present_mode,
@@ -229,6 +321,9 @@ impl VulkanSwapchain {
             for view in self.chain.views.drain(..) {
                 self.device.device.destroy_image_view(view, None);
             }
+            if let Some(depth) = self.chain.depth.take() {
+                destroy_depth(&self.device, depth);
+            }
         }
     }
 
@@ -240,20 +335,33 @@ impl VulkanSwapchain {
         if let Some(fb) = self.framebuffers.get(&(render_pass, index)) {
             return Ok(*fb);
         }
-        let (rp, attachment_count) = {
+        let (rp, color_count, depth_format) = {
             let reg = self.device.registry.borrow();
             let entry = reg
                 .render_passes
                 .get(&render_pass)
                 .ok_or(SurfaceError::Backend("render pass not registered"))?;
-            (entry.render_pass, entry.attachment_count)
+            (entry.render_pass, entry.color_count, entry.depth_format)
         };
-        if attachment_count != 1 {
+        if color_count != 1 {
             return Err(SurfaceError::Backend(
                 "swapchain passes must have exactly one colour attachment",
             ));
         }
-        let attachments = [self.chain.views[index as usize]];
+        let mut attachments = vec![self.chain.views[index as usize]];
+        if let Some(format) = depth_format {
+            if format != DEPTH_FORMAT {
+                return Err(SurfaceError::Backend(
+                    "swapchain depth attachments must be Depth32Float",
+                ));
+            }
+            let depth = self
+                .chain
+                .depth
+                .as_ref()
+                .ok_or(SurfaceError::Backend("swapchain has no depth buffer"))?;
+            attachments.push(depth.view);
+        }
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(rp)
             .attachments(&attachments)
@@ -292,17 +400,31 @@ impl VulkanSwapchain {
                     framebuffer: _,
                 } => {
                     let fb = self.framebuffer(render_pass, index)?;
-                    let (rp, clear) = {
+                    let (rp, clear, has_depth, clear_depth) = {
                         let reg = d.registry.borrow();
                         let entry = reg
                             .render_passes
                             .get(&render_pass)
                             .ok_or(SurfaceError::Backend("render pass not registered"))?;
-                        (entry.render_pass, entry.clear)
+                        (
+                            entry.render_pass,
+                            entry.clear,
+                            entry.depth_format.is_some(),
+                            entry.clear_depth,
+                        )
                     };
-                    let clear_values = [vk::ClearValue {
+                    // One clear value per attachment: colour first, then depth.
+                    let mut clear_values = vec![vk::ClearValue {
                         color: vk::ClearColorValue { float32: clear },
                     }];
+                    if has_depth {
+                        clear_values.push(vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue {
+                                depth: clear_depth,
+                                stencil: 0,
+                            },
+                        });
+                    }
                     let info = vk::RenderPassBeginInfo::default()
                         .render_pass(rp)
                         .framebuffer(fb)

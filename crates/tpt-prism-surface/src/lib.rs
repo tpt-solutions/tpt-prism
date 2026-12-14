@@ -54,6 +54,13 @@ pub enum WindowHandle {
     },
 }
 
+/// The X11 window id as `u64`. `c_ulong` is 64-bit on some targets and 32-bit on
+/// others, so the conversion is an identity on one and a widening on the other.
+#[allow(clippy::useless_conversion)]
+fn xlib_window(window: std::os::raw::c_ulong) -> u64 {
+    u64::from(window)
+}
+
 impl WindowHandle {
     /// Converts `raw-window-handle` types, as supplied by a windowing library.
     ///
@@ -74,7 +81,7 @@ impl WindowHandle {
                 hinstance: w.hinstance.ok_or(SurfaceError::InvalidWindowHandle)?.get() as usize,
             },
             (W::Xlib(w), D::Xlib(d)) => WindowHandle::Xlib {
-                window: w.window as u64,
+                window: xlib_window(w.window),
                 display: d.display.ok_or(SurfaceError::InvalidWindowHandle)?.as_ptr() as usize,
             },
             (W::Wayland(w), D::Wayland(d)) => WindowHandle::Wayland {

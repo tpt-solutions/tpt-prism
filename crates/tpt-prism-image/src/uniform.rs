@@ -42,6 +42,19 @@ impl Mat4 {
         }
     }
 
+    /// Rotation about the X axis by `radians`, right-handed.
+    pub fn rotation_x(radians: f32) -> Mat4 {
+        let (s, c) = radians.sin_cos();
+        Mat4 {
+            cols: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, s, 0.0],
+                [0.0, -s, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     /// Rotation about the Y axis by `radians`, right-handed.
     pub fn rotation_y(radians: f32) -> Mat4 {
         let (s, c) = radians.sin_cos();

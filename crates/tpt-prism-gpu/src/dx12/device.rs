@@ -22,7 +22,8 @@ use tpt_prism_image::memory::{
 use tpt_prism_image::{Format, SubresourceRange, Texture, TextureDesc};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
-    BlendState, CullMode, FrontFace, GraphicsPipeline, RenderPass, VertexFormat,
+    BlendState, CompareOp, CullMode, DepthStencilState, FrontFace, GraphicsPipeline, RenderPass,
+    VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
 use windows::core::{Interface, PCSTR, PCWSTR};
@@ -31,9 +32,10 @@ use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
-    DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIAdapter1, IDXGIFactory4, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -239,7 +241,11 @@ impl GpuMemory for Dx12Memory {
 pub(crate) struct RenderPassEntry {
     pub(crate) clear: [f32; 4],
     pub(crate) format: DXGI_FORMAT,
-    pub(crate) attachment_count: usize,
+    pub(crate) color_count: usize,
+    /// Whether the pass has a depth attachment (always `DXGI_FORMAT_D32_FLOAT`).
+    pub(crate) has_depth: bool,
+    /// Depth cleared by a `LoadOp::Clear` depth attachment.
+    pub(crate) clear_depth: f32,
 }
 
 /// Root parameter indices of one bind-group set. `None` when the layout has no
@@ -483,27 +489,32 @@ impl Dx12Device {
         self.wait_idle()
     }
 
-    /// Registers a render pass. Only a single colour attachment is supported.
+    /// Registers a render pass. Supports one colour attachment and, optionally,
+    /// one `Depth32Float` attachment.
     ///
     /// # Errors
-    /// Fails for depth attachments or multiple colour attachments.
+    /// Fails for multiple colour attachments or any other depth format.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
         let desc = pass.desc();
-        if desc.depth_attachment.is_some() {
-            return Err(GpuError::Unsupported("depth attachments on DX12"));
-        }
         let [color] = desc.color_attachments.as_slice() else {
             return Err(GpuError::Unsupported(
                 "DX12 passes need one colour attachment",
             ));
         };
         let format = dxgi_format(color.format)?;
+        let has_depth = match desc.depth_attachment {
+            None => false,
+            Some(depth) if depth.format == Format::Depth32Float => true,
+            Some(_) => return Err(GpuError::Unsupported("DX12 depth must be Depth32Float")),
+        };
         self.registry.borrow_mut().render_passes.insert(
             pass.id(),
             RenderPassEntry {
                 clear: desc.clear_color,
                 format,
-                attachment_count: 1,
+                color_count: 1,
+                has_depth,
+                clear_depth: desc.clear_depth,
             },
         );
         Ok(())
@@ -684,24 +695,24 @@ impl Dx12Device {
     /// Registers a pipeline: root signature, pipeline state object and viewport.
     ///
     /// # Errors
-    /// Fails on depth state (not yet supported on DX12), a missing render pass,
+    /// Fails on stencil state (not yet supported on DX12), a missing render pass,
     /// missing DXIL, or a driver rejection of the root signature or state.
     pub fn register_pipeline(&self, pipeline: &GraphicsPipeline<'_>) -> Result<(), GpuError> {
         let desc = pipeline.desc();
-        if desc.depth_stencil.is_some() {
-            return Err(GpuError::Unsupported("depth/stencil state on DX12"));
+        if desc.depth_stencil.is_some_and(|ds| ds.stencil.is_some()) {
+            return Err(GpuError::Unsupported("stencil state on DX12"));
         }
         if desc.vertex_shader.dxil.is_empty() || desc.fragment_shader.dxil.is_empty() {
             return Err(GpuError::Unsupported("shader has no DXIL"));
         }
-        let format = {
+        let (format, has_depth) = {
             let reg = self.registry.borrow();
-            reg.render_passes
-                .get(&pipeline.render_pass_id())
-                .ok_or(GpuError::NotRegistered {
+            let entry = reg.render_passes.get(&pipeline.render_pass_id()).ok_or(
+                GpuError::NotRegistered {
                     kind: "render pass",
-                })?
-                .format
+                },
+            )?;
+            (entry.format, entry.has_depth)
         };
 
         // One table per (set, class). Ranges use the binding as register number and
@@ -844,13 +855,18 @@ impl Dx12Device {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            DepthStencilState: depth_stencil_desc(desc.depth_stencil),
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: inputs.as_ptr(),
                 NumElements: inputs.len() as u32,
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
-            DSVFormat: DXGI_FORMAT_UNKNOWN,
+            DSVFormat: if has_depth {
+                DXGI_FORMAT_D32_FLOAT
+            } else {
+                DXGI_FORMAT_UNKNOWN
+            },
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -1026,6 +1042,39 @@ impl Dx12Device {
             .bind_groups
             .insert(group.id(), entry);
         Ok(())
+    }
+}
+
+/// Depth state for a pipeline. Without depth state, depth testing and writes are off.
+fn depth_stencil_desc(state: Option<DepthStencilState>) -> D3D12_DEPTH_STENCIL_DESC {
+    let Some(ds) = state else {
+        return D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: false.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            ..Default::default()
+        };
+    };
+    let func = match ds.depth_compare {
+        CompareOp::Never => D3D12_COMPARISON_FUNC_NEVER,
+        CompareOp::Less => D3D12_COMPARISON_FUNC_LESS,
+        CompareOp::LessEqual => D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        CompareOp::Equal => D3D12_COMPARISON_FUNC_EQUAL,
+        CompareOp::NotEqual => D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        CompareOp::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        CompareOp::Greater => D3D12_COMPARISON_FUNC_GREATER,
+        CompareOp::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+    };
+    D3D12_DEPTH_STENCIL_DESC {
+        DepthEnable: ds.depth_test.into(),
+        DepthWriteMask: if ds.depth_write {
+            D3D12_DEPTH_WRITE_MASK_ALL
+        } else {
+            D3D12_DEPTH_WRITE_MASK_ZERO
+        },
+        DepthFunc: func,
+        StencilEnable: false.into(),
+        ..Default::default()
     }
 }
 
