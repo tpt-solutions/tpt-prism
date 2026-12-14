@@ -7,6 +7,8 @@ members = [
     "crates/tpt-prism-contracts",
     "crates/tpt-prism-image",
     "crates/tpt-prism-surface",
+    "crates/tpt-prism-pipeline",
+    "crates/tpt-prism-command",
 ]
 
 [workspace.package]

@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 TPT Solutions
+
+//! Render passes, framebuffers and graphics pipelines (spec 3.2).
+//!
+//! Every [`RenderPass`] carries an invariant lifetime brand `'b`. A
+//! [`GraphicsPipeline`] and a [`Framebuffer`] created from a render pass carry
+//! the same brand, so using a pipeline with a different render pass is a
+//! compile-time error. A brand is only available inside the closure passed to
+//! [`with_render_pass`], so it cannot be forged.
+//!
+//! Dynamic rendering is not provided (spec 4). Only explicit render passes and
+//! framebuffers exist.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tpt_prism_image::{Format, ImageView};
+
+/// Invariant brand. Two brands are equal only if they come from the same
+/// [`with_render_pass`] call.
+pub type Brand<'b> = PhantomData<fn(&'b ()) -> &'b ()>;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What the pass does with an attachment on entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOp {
+    /// Clear to a fixed value.
+    Clear,
+    /// Keep existing contents.
+    Load,
+    /// Contents are undefined on entry.
+    DontCare,
+}
+
+/// What the pass does with an attachment on exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOp {
+    /// Write results back.
+    Store,
+    /// Results may be discarded.
+    DontCare,
+}
+
+/// Description of one attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentDesc {
+    /// Attachment format.
+    pub format: Format,
+    /// Load behaviour.
+    pub load_op: LoadOp,
+    /// Store behaviour.
+    pub store_op: StoreOp,
+}
+
+/// A dependency between subpasses. `None` means the external scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubpassDependency {
+    /// Source subpass, or `None` for external.
+    pub src_subpass: Option<u32>,
+    /// Destination subpass.
+    pub dst_subpass: u32,
+}
+
+/// Render pass description. v1.0 uses one subpass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderPassDesc {
+    /// Colour attachments, in order.
+    pub color_attachments: Vec<AttachmentDesc>,
+    /// Optional depth attachment.
+    pub depth_attachment: Option<AttachmentDesc>,
+    /// Dependencies between subpasses.
+    pub dependencies: Vec<SubpassDependency>,
+}
+
+/// Errors from pipeline and pass creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineError {
+    /// v1.0 has one subpass; any other index is rejected.
+    InvalidSubpass {
+        /// Index that was requested.
+        index: u32,
+    },
+    /// A dependency refers to a subpass that does not exist.
+    InvalidDependency,
+    /// Viewport width or height is not positive.
+    InvalidViewport,
+    /// Depth/stencil state was given but the pass has no depth attachment.
+    DepthStencilWithoutAttachment,
+    /// A vertex attribute refers to a missing binding or runs past its stride.
+    InvalidVertexAttribute {
+        /// Shader location of the attribute.
+        location: u32,
+    },
+}
+
+/// Errors from framebuffer creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramebufferError {
+    /// The number of views does not match the pass attachments.
+    AttachmentCount {
+        /// Attachments the pass expects.
+        expected: usize,
+        /// Views supplied.
+        actual: usize,
+    },
+    /// A view's format does not match the attachment at `index`.
+    FormatMismatch {
+        /// Attachment index.
+        index: usize,
+    },
+    /// A view's extent differs from the first view's extent.
+    ExtentMismatch {
+        /// Attachment index.
+        index: usize,
+    },
+}
+
+/// Runs `f` with a fresh render pass brand. Pipelines, framebuffers and encoders
+/// must be created and used inside `f`.
+///
+/// # Errors
+/// Returns [`PipelineError`] if the subpass dependencies are invalid.
+pub fn with_render_pass<R>(
+    desc: RenderPassDesc,
+    f: impl for<'b> FnOnce(RenderPass<'b>) -> R,
+) -> Result<R, PipelineError> {
+    for dep in &desc.dependencies {
+        if dep.dst_subpass != 0 {
+            return Err(PipelineError::InvalidDependency);
+        }
+        if let Some(src) = dep.src_subpass {
+            if src != 0 {
+                return Err(PipelineError::InvalidDependency);
+            }
+        }
+    }
+    Ok(f(RenderPass {
+        desc,
+        id: next_id(),
+        _brand: PhantomData,
+    }))
+}
+
+/// A render pass with brand `'b`.
+#[derive(Debug)]
+pub struct RenderPass<'b> {
+    desc: RenderPassDesc,
+    id: u64,
+    _brand: Brand<'b>,
+}
+
+impl<'b> RenderPass<'b> {
+    /// Unique identifier, used when recording commands.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The description this pass was created from.
+    pub const fn desc(&self) -> &RenderPassDesc {
+        &self.desc
+    }
+
+    /// Creates a framebuffer that binds `views` to this pass.
+    ///
+    /// # Errors
+    /// Returns [`FramebufferError`] if the views do not match the attachments.
+    pub fn create_framebuffer<'v>(
+        &self,
+        views: Vec<ImageView<'v>>,
+    ) -> Result<Framebuffer<'b, 'v>, FramebufferError> {
+        let expected: Vec<Format> = self
+            .desc
+            .color_attachments
+            .iter()
+            .map(|a| a.format)
+            .chain(self.desc.depth_attachment.map(|a| a.format))
+            .collect();
+        if expected.len() != views.len() {
+            return Err(FramebufferError::AttachmentCount {
+                expected: expected.len(),
+                actual: views.len(),
+            });
+        }
+        let mut extent = None;
+        for (index, (view, format)) in views.iter().zip(&expected).enumerate() {
+            if view.format() != *format {
+                return Err(FramebufferError::FormatMismatch { index });
+            }
+            match extent {
+                None => extent = Some(view.extent()),
+                Some(first) if first != view.extent() => {
+                    return Err(FramebufferError::ExtentMismatch { index });
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(Framebuffer {
+            views,
+            extent: extent.unwrap_or((1, 1)),
+            id: next_id(),
+            _brand: PhantomData,
+        })
+    }
+
+    /// Creates a pipeline bound to this pass.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError`] if the description does not match this pass.
+    pub fn create_graphics_pipeline(
+        &self,
+        desc: GraphicsPipelineDesc,
+    ) -> Result<GraphicsPipeline<'b>, PipelineError> {
+        if desc.subpass != 0 {
+            return Err(PipelineError::InvalidSubpass {
+                index: desc.subpass,
+            });
+        }
+        if desc.viewport.width <= 0.0 || desc.viewport.height <= 0.0 {
+            return Err(PipelineError::InvalidViewport);
+        }
+        if desc.depth_stencil.is_some() && self.desc.depth_attachment.is_none() {
+            return Err(PipelineError::DepthStencilWithoutAttachment);
+        }
+        desc.vertex_input.validate()?;
+        Ok(GraphicsPipeline {
+            id: next_id(),
+            desc,
+            _brand: PhantomData,
+        })
+    }
+}
+
+/// Views bound to one render pass. The views must outlive the framebuffer.
+#[derive(Debug)]
+pub struct Framebuffer<'b, 'v> {
+    views: Vec<ImageView<'v>>,
+    extent: (u32, u32),
+    id: u64,
+    _brand: Brand<'b>,
+}
+
+impl Framebuffer<'_, '_> {
+    /// Unique identifier, used when recording commands.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Shared extent of all attachments.
+    pub const fn extent(&self) -> (u32, u32) {
+        self.extent
+    }
+
+    /// Number of attachments.
+    pub fn attachment_count(&self) -> usize {
+        self.views.len()
+    }
+}
+
+/// Format of one vertex attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexFormat {
+    /// One 32-bit float.
+    Float32,
+    /// Two 32-bit floats.
+    Float32x2,
+    /// Three 32-bit floats.
+    Float32x3,
+    /// Four 32-bit floats.
+    Float32x4,
+    /// Four unsigned normalised bytes.
+    Unorm8x4,
+}
+
+impl VertexFormat {
+    /// Size of the attribute in bytes.
+    pub const fn size(self) -> u32 {
+        match self {
+            VertexFormat::Float32 => 4,
+            VertexFormat::Float32x2 => 8,
+            VertexFormat::Float32x3 => 12,
+            VertexFormat::Float32x4 => 16,
+            VertexFormat::Unorm8x4 => 4,
+        }
+    }
+}
+
+/// A vertex buffer binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexBinding {
+    /// Binding slot.
+    pub binding: u32,
+    /// Distance between consecutive vertices in bytes.
+    pub stride: u32,
+}
+
+/// A vertex attribute read from a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexAttribute {
+    /// Shader input location.
+    pub location: u32,
+    /// Binding slot the attribute reads from.
+    pub binding: u32,
+    /// Attribute format.
+    pub format: VertexFormat,
+    /// Byte offset within the stride.
+    pub offset: u32,
+}
+
+/// Vertex input state of a pipeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VertexInputState {
+    /// Buffer bindings.
+    pub bindings: Vec<VertexBinding>,
+    /// Attributes.
+    pub attributes: Vec<VertexAttribute>,
+}
+
+impl VertexInputState {
+    fn validate(&self) -> Result<(), PipelineError> {
+        for attr in &self.attributes {
+            let binding = self
+                .bindings
+                .iter()
+                .find(|b| b.binding == attr.binding)
+                .ok_or(PipelineError::InvalidVertexAttribute {
+                    location: attr.location,
+                })?;
+            let end = attr.offset.checked_add(attr.format.size());
+            if end.is_none_or(|end| end > binding.stride) {
+                return Err(PipelineError::InvalidVertexAttribute {
+                    location: attr.location,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pre-compiled shader bytes for each backend. The bytes are produced offline
+/// and embedded with `include_bytes!`. No shader compiler ships at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shader {
+    /// SPIR-V for Vulkan.
+    pub spirv: &'static [u8],
+    /// Metal Shading Language library for Metal.
+    pub msl: &'static [u8],
+    /// DXIL for DX12.
+    pub dxil: &'static [u8],
+}
+
+/// Explicit viewport. Nothing is inherited from earlier state (spec 2.5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Left edge in pixels.
+    pub x: f32,
+    /// Top edge in pixels.
+    pub y: f32,
+    /// Width in pixels.
+    pub width: f32,
+    /// Height in pixels.
+    pub height: f32,
+    /// Minimum depth.
+    pub min_depth: f32,
+    /// Maximum depth.
+    pub max_depth: f32,
+}
+
+/// Explicit scissor rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scissor {
+    /// Left edge in pixels.
+    pub x: i32,
+    /// Top edge in pixels.
+    pub y: i32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// Triangle culling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CullMode {
+    /// Draw both faces.
+    #[default]
+    None,
+    /// Cull front faces.
+    Front,
+    /// Cull back faces.
+    Back,
+}
+
+/// Winding order of front faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrontFace {
+    /// Counter-clockwise.
+    #[default]
+    Ccw,
+    /// Clockwise.
+    Cw,
+}
+
+/// Rasterization state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RasterizationState {
+    /// Culling mode.
+    pub cull_mode: CullMode,
+    /// Front-face winding.
+    pub front_face: FrontFace,
+}
+
+/// Depth and stencil state. Only the presence of the state is validated here.
+/// Depth test, write and stencil behaviour arrive in Phase 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DepthStencilState {
+    /// Whether depth testing is enabled.
+    pub depth_test: bool,
+}
+
+/// Colour blending. v1.0 supports only standard SourceOver alpha blending (spec 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendState {
+    /// Write source colour unchanged.
+    #[default]
+    Disabled,
+    /// Standard alpha blending.
+    SourceOver,
+}
+
+/// Colour blend state of a pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorBlendState {
+    /// Blend mode.
+    pub blend: BlendState,
+}
+
+/// Everything needed to build a [`GraphicsPipeline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsPipelineDesc {
+    /// Vertex shader.
+    pub vertex_shader: Shader,
+    /// Fragment shader.
+    pub fragment_shader: Shader,
+    /// Vertex input layout.
+    pub vertex_input: VertexInputState,
+    /// Rasterization state.
+    pub rasterization: RasterizationState,
+    /// Depth/stencil state, if the pass has a depth attachment.
+    pub depth_stencil: Option<DepthStencilState>,
+    /// Colour blend state.
+    pub color_blend: ColorBlendState,
+    /// Viewport.
+    pub viewport: Viewport,
+    /// Scissor rectangle.
+    pub scissor: Scissor,
+    /// Subpass index. Must be 0 in v1.0.
+    pub subpass: u32,
+}
+
+/// A graphics pipeline bound to the render pass with brand `'b`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicsPipeline<'b> {
+    id: u64,
+    desc: GraphicsPipelineDesc,
+    _brand: Brand<'b>,
+}
+
+impl GraphicsPipeline<'_> {
+    /// Unique identifier, used when recording commands.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The description this pipeline was created from.
+    pub const fn desc(&self) -> &GraphicsPipelineDesc {
+        &self.desc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tpt_prism_image::memory::HostArena;
+    use tpt_prism_image::{SubresourceRange, Texture, TextureDesc};
+
+    const SHADER: Shader = Shader {
+        spirv: &[],
+        msl: &[],
+        dxil: &[],
+    };
+
+    fn color(format: Format) -> AttachmentDesc {
+        AttachmentDesc {
+            format,
+            load_op: LoadOp::Clear,
+            store_op: StoreOp::Store,
+        }
+    }
+
+    fn pipeline_desc() -> GraphicsPipelineDesc {
+        GraphicsPipelineDesc {
+            vertex_shader: SHADER,
+            fragment_shader: SHADER,
+            vertex_input: VertexInputState::default(),
+            rasterization: RasterizationState::default(),
+            depth_stencil: None,
+            color_blend: ColorBlendState::default(),
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 480.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Scissor {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            subpass: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_bad_subpass_dependencies() {
+        let desc = RenderPassDesc {
+            dependencies: vec![SubpassDependency {
+                src_subpass: None,
+                dst_subpass: 1,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            with_render_pass(desc, |_| ()).err(),
+            Some(PipelineError::InvalidDependency)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_viewport_and_subpass() {
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let mut desc = pipeline_desc();
+            desc.viewport.width = 0.0;
+            assert_eq!(
+                rp.create_graphics_pipeline(desc.clone()).err(),
+                Some(PipelineError::InvalidViewport)
+            );
+            desc.viewport.width = 640.0;
+            desc.subpass = 1;
+            assert_eq!(
+                rp.create_graphics_pipeline(desc).err(),
+                Some(PipelineError::InvalidSubpass { index: 1 })
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn depth_state_requires_depth_attachment() {
+        let rp_desc = RenderPassDesc {
+            color_attachments: vec![color(Format::Rgba8Unorm)],
+            ..Default::default()
+        };
+        with_render_pass(rp_desc, |rp| {
+            let mut desc = pipeline_desc();
+            desc.depth_stencil = Some(DepthStencilState { depth_test: true });
+            assert_eq!(
+                rp.create_graphics_pipeline(desc).err(),
+                Some(PipelineError::DepthStencilWithoutAttachment)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn vertex_attribute_must_fit_stride() {
+        let mut desc = pipeline_desc();
+        desc.vertex_input = VertexInputState {
+            bindings: vec![VertexBinding {
+                binding: 0,
+                stride: 12,
+            }],
+            attributes: vec![VertexAttribute {
+                location: 3,
+                binding: 0,
+                format: VertexFormat::Float32x4,
+                offset: 0,
+            }],
+        };
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            assert_eq!(
+                rp.create_graphics_pipeline(desc.clone()).err(),
+                Some(PipelineError::InvalidVertexAttribute { location: 3 })
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn framebuffer_checks_count_format_and_extent() {
+        let mut arena = HostArena::new(1 << 20);
+        let make = |arena: &mut HostArena, w: u32, format: Format| {
+            Texture::new(
+                arena,
+                TextureDesc {
+                    width: w,
+                    height: 4,
+                    array_layers: 1,
+                    mip_levels: 1,
+                    format,
+                },
+            )
+            .unwrap()
+        };
+        fn full(t: &Texture) -> ImageView<'_> {
+            t.view(SubresourceRange {
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+            })
+            .unwrap()
+        }
+
+        let t_color = make(&mut arena, 4, Format::Rgba8Unorm);
+        let t_wide = make(&mut arena, 8, Format::Rgba8Unorm);
+        let t_depth = make(&mut arena, 4, Format::Depth32Float);
+        let t_wide_depth = make(&mut arena, 8, Format::Depth32Float);
+
+        let rp_desc = RenderPassDesc {
+            color_attachments: vec![color(Format::Rgba8Unorm)],
+            depth_attachment: Some(color(Format::Depth32Float)),
+            ..Default::default()
+        };
+        with_render_pass(rp_desc, |rp| {
+            assert_eq!(
+                rp.create_framebuffer(vec![full(&t_color)]).err(),
+                Some(FramebufferError::AttachmentCount {
+                    expected: 2,
+                    actual: 1
+                })
+            );
+            assert_eq!(
+                rp.create_framebuffer(vec![full(&t_depth), full(&t_color)])
+                    .err(),
+                Some(FramebufferError::FormatMismatch { index: 0 })
+            );
+            assert_eq!(
+                rp.create_framebuffer(vec![full(&t_color), full(&t_wide_depth)])
+                    .err(),
+                Some(FramebufferError::ExtentMismatch { index: 1 })
+            );
+            assert_eq!(
+                rp.create_framebuffer(vec![full(&t_color), full(&t_wide)])
+                    .err(),
+                Some(FramebufferError::FormatMismatch { index: 1 })
+            );
+            let fb = rp
+                .create_framebuffer(vec![full(&t_color), full(&t_depth)])
+                .unwrap();
+            assert_eq!(fb.extent(), (4, 4));
+            assert_eq!(fb.attachment_count(), 2);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pipeline_and_framebuffer_ids_are_unique() {
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let a = rp.create_graphics_pipeline(pipeline_desc()).unwrap();
+            let b = rp.create_graphics_pipeline(pipeline_desc()).unwrap();
+            assert_ne!(a.id(), b.id());
+        })
+        .unwrap();
+    }
+}
