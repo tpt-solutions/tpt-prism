@@ -388,7 +388,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut arena = HostArena::new(1 << 12);
+        let mut arena = HostArena::new(1 << 20);
         let texture = Texture::new(
             &mut arena,
             TextureDesc {

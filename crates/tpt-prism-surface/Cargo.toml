@@ -13,6 +13,7 @@ repository.workspace = true
 
 [dependencies]
 tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }
+tpt-prism-command = { path = "../tpt-prism-command", version = "0.1.0" }
 
 [lints]
 workspace = true

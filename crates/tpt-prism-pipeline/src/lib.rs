@@ -74,7 +74,7 @@ pub struct SubpassDependency {
 }
 
 /// Render pass description. v1.0 uses one subpass.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderPassDesc {
     /// Colour attachments, in order.
     pub color_attachments: Vec<AttachmentDesc>,
@@ -82,6 +82,8 @@ pub struct RenderPassDesc {
     pub depth_attachment: Option<AttachmentDesc>,
     /// Dependencies between subpasses.
     pub dependencies: Vec<SubpassDependency>,
+    /// Colour cleared by `LoadOp::Clear` attachments, RGBA. Defaults to transparent black.
+    pub clear_color: [f32; 4],
 }
 
 /// Errors from pipeline and pass creation.
@@ -218,8 +220,22 @@ impl<'b> RenderPass<'b> {
             views,
             extent: extent.unwrap_or((1, 1)),
             id: next_id(),
+            external: false,
             _brand: PhantomData,
         })
+    }
+
+    /// Creates a framebuffer whose images are owned by the backend (for example
+    /// swapchain images). Only the extent is known here; the backend checks it
+    /// against the image it substitutes.
+    pub fn create_external_framebuffer(&self, extent: (u32, u32)) -> Framebuffer<'b, 'static> {
+        Framebuffer {
+            views: Vec::new(),
+            extent,
+            id: next_id(),
+            external: true,
+            _brand: PhantomData,
+        }
     }
 
     /// Creates a pipeline bound to this pass.
@@ -255,6 +271,7 @@ impl<'b> RenderPass<'b> {
         desc.vertex_input.validate()?;
         Ok(GraphicsPipeline {
             id: next_id(),
+            render_pass: self.id,
             desc,
             _brand: PhantomData,
         })
@@ -267,6 +284,7 @@ pub struct Framebuffer<'b, 'v> {
     views: Vec<ImageView<'v>>,
     extent: (u32, u32),
     id: u64,
+    external: bool,
     _brand: Brand<'b>,
 }
 
@@ -284,6 +302,12 @@ impl Framebuffer<'_, '_> {
     /// Number of attachments.
     pub fn attachment_count(&self) -> usize {
         self.views.len()
+    }
+
+    /// `true` for framebuffers whose images are owned by a backend, such as
+    /// swapchain images. The backend substitutes the image it has acquired.
+    pub const fn is_external(&self) -> bool {
+        self.external
     }
 }
 
@@ -553,6 +577,7 @@ pub struct GraphicsPipelineDesc {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphicsPipeline<'b> {
     id: u64,
+    render_pass: u64,
     desc: GraphicsPipelineDesc,
     _brand: Brand<'b>,
 }
@@ -561,6 +586,11 @@ impl GraphicsPipeline<'_> {
     /// Unique identifier, used when recording commands.
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Id of the render pass this pipeline was created for.
+    pub const fn render_pass_id(&self) -> u64 {
+        self.render_pass
     }
 
     /// The description this pipeline was created from.
@@ -896,7 +926,7 @@ mod depth_and_binding_tests {
 
     #[test]
     fn bind_group_must_match_layout_exactly() {
-        let mut arena = HostArena::new(1 << 16);
+        let mut arena = HostArena::new(1 << 20);
         let uniform = tpt_prism_image::memory::StorageBuffer::new(&mut arena, 64, 4)
             .unwrap()
             .allocation();

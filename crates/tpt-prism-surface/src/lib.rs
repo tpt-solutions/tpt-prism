@@ -17,6 +17,7 @@
 
 use std::marker::PhantomData;
 
+use tpt_prism_command::CommandBuffer;
 use tpt_prism_contracts::{Acquired, Presented, Rendered, State};
 
 /// Native window handle supplied by the host. Pointers and handles are passed
@@ -100,6 +101,10 @@ pub trait SwapchainBackend {
 
     /// Acquires the next image and returns its index.
     fn acquire_next_image(&mut self) -> Result<u32, SurfaceError>;
+
+    /// Executes `commands` into the image at `index`. The backend waits for the
+    /// image to be available and signals completion for [`SwapchainBackend::present`].
+    fn submit(&mut self, index: u32, commands: &CommandBuffer) -> Result<(), SurfaceError>;
 
     /// Queues the image at `index` for presentation.
     fn present(&mut self, index: u32) -> Result<(), SurfaceError>;
@@ -240,10 +245,14 @@ impl<'a, S: State> Frame<'a, S> {
 }
 
 impl<'a> Frame<'a, Acquired> {
-    /// Marks the image as rendered. Call this after the command buffer that
-    /// writes the image has been submitted.
-    pub fn mark_rendered(self) -> Frame<'a, Rendered> {
-        self.transition()
+    /// Executes the recorded commands into this image. This is the only way to
+    /// reach `Rendered`, so an image cannot be presented without being written.
+    ///
+    /// # Errors
+    /// Returns the backend's error if submission fails.
+    pub fn submit(self, commands: &CommandBuffer) -> Result<Frame<'a, Rendered>, SurfaceError> {
+        self.swapchain.backend.submit(self.index.0, commands)?;
+        Ok(self.transition())
     }
 }
 
@@ -262,6 +271,7 @@ pub struct HeadlessBackend {
     image_count: u32,
     next: u32,
     presented: Vec<u32>,
+    submitted: Vec<(u32, usize)>,
 }
 
 impl HeadlessBackend {
@@ -271,12 +281,18 @@ impl HeadlessBackend {
             image_count,
             next: 0,
             presented: Vec::new(),
+            submitted: Vec::new(),
         }
     }
 
     /// Indices passed to [`SwapchainBackend::present`], in order.
     pub fn presented(&self) -> &[u32] {
         &self.presented
+    }
+
+    /// `(image index, command count)` for each submission, in order.
+    pub fn submitted(&self) -> &[(u32, usize)] {
+        &self.submitted
     }
 }
 
@@ -294,6 +310,11 @@ impl SwapchainBackend for HeadlessBackend {
         Ok(index)
     }
 
+    fn submit(&mut self, index: u32, commands: &CommandBuffer) -> Result<(), SurfaceError> {
+        self.submitted.push((index, commands.commands().len()));
+        Ok(())
+    }
+
     fn present(&mut self, index: u32) -> Result<(), SurfaceError> {
         self.presented.push(index);
         Ok(())
@@ -308,6 +329,7 @@ impl SwapchainBackend for HeadlessBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tpt_prism_command::CommandEncoder;
 
     fn desc() -> SwapchainDesc {
         SwapchainDesc {
@@ -360,7 +382,7 @@ mod tests {
 
         let frame = chain.acquire_next_image().unwrap();
         assert_eq!(frame.index().get(), 0);
-        let rendered = frame.mark_rendered();
+        let rendered = frame.submit(&CommandEncoder::new().finish()).unwrap();
         let presented = rendered.present().unwrap();
         assert_eq!(presented.index().get(), 0);
 
@@ -375,7 +397,11 @@ mod tests {
         for _ in 0..10 {
             let frame = chain.acquire_next_image().unwrap();
             assert!(frame.index().get() < 3);
-            let _presented = frame.mark_rendered().present().unwrap();
+            let _presented = frame
+                .submit(&CommandEncoder::new().finish())
+                .unwrap()
+                .present()
+                .unwrap();
         }
     }
 
@@ -388,6 +414,9 @@ mod tests {
             }
             fn acquire_next_image(&mut self) -> Result<u32, SurfaceError> {
                 Ok(5)
+            }
+            fn submit(&mut self, _: u32, _: &CommandBuffer) -> Result<(), SurfaceError> {
+                Ok(())
             }
             fn present(&mut self, _: u32) -> Result<(), SurfaceError> {
                 Ok(())
