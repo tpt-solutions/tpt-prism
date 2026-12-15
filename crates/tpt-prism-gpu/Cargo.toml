@@ -10,6 +10,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["vulkan", "dx12", "metal", "gpu", "graphics"]
+categories = ["rendering::graphics-api", "os::windows-apis", "os::macos-apis", "external-ffi-bindings"]
 
 [dependencies]
 tpt-prism-contracts = { path = "../tpt-prism-contracts", version = "0.1.0" }

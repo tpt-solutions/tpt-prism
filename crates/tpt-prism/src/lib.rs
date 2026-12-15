@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! tpt-prism: a zero-build-script, formally-contracted GPU rasterization substrate.
-//!
-//! This umbrella crate re-exports the five layer crates. Safety comes from
-//! type-state encoding and contracts, not from runtime validation (spec 2.4).
-//!
-//! Status: the backend-agnostic layers are implemented and tested. The Vulkan,
-//! Metal and DX12 platform backends are not written yet.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

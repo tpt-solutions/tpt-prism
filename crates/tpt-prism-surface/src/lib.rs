@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! Platform surfaces and swapchains (spec 3.1).
-//!
-//! Prism accepts native window handles from the host and never creates
-//! windows. The frame lifecycle is encoded as a type-state:
-//! `Acquired -> Rendered -> Presented`. A frame borrows its swapchain
-//! mutably, so the swapchain cannot be recreated while an image is in use.
-//!
-//! The platform layer is a [`SwapchainBackend`] trait. The Vulkan, Metal and
-//! DX12 implementations are not written yet; [`HeadlessBackend`] lets the
-//! lifecycle be tested without a GPU.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

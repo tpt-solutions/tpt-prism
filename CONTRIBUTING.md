@@ -104,5 +104,7 @@ cargo test --workspace
 scripts/check-policy.sh
 ```
 
-Update `CHANGELOG.md` under `Unreleased`, and tick off completed items in
-`todo.md`.
+Update the `CHANGELOG.md` of each crate you changed under `Unreleased`, and the
+workspace `CHANGELOG.md` for cross-crate changes. Tick off completed items in
+`todo.md`. Each crate's README is included as its crate docs, so its examples run
+as doctests.

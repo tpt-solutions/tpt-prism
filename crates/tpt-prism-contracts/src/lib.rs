@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! Formal specification layer for tpt-prism.
-//!
-//! This crate holds the type-state markers used across the workspace and the
-//! `requires!` / `ensures!` contract macros. Contracts are `debug_assert!`
-//! backed: they are checked in debug builds and compile to nothing in release.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

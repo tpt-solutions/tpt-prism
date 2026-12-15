@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this crate are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The workspace changelog
+is at [CHANGELOG.md](https://github.com/tpt-solutions/tpt-prism/blob/master/CHANGELOG.md).
+
+## [Unreleased]
+
+### Added
+
+- `RenderPass` with an invariant lifetime brand, created by `with_render_pass`.
+- `Framebuffer`, including `create_external_framebuffer` for backend-owned images.
+- `GraphicsPipeline` with vertex input, rasterisation, depth and stencil state, SourceOver blending, viewport and scissor.
+- `bindings` module: `BindGroupLayout` and `BindGroup`, checked at construction.
+- `RenderPassDesc::clear_depth` for the depth clear value.
+
+### Changed
+
+- Depth state on a pipeline requires a depth attachment in the pass.

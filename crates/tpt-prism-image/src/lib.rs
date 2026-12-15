@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! Textures, image views and samplers (spec 3.4).
-//!
-//! Invalid sub-ranges of a texture are rejected when an [`ImageView`] is
-//! created, so a view can never refer to a mip level or layer that does not
-//! exist.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

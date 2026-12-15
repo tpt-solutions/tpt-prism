@@ -33,13 +33,17 @@ its caller (`tpt-nova`).
 | `tpt-prism-pipeline` | Render passes, framebuffers, and graphics pipelines bound to a render pass by an invariant brand |
 | `tpt-prism-command` | `CommandEncoder<State>` with `Idle`, `InRenderPass` and `InComputePass` |
 | `tpt-prism-image` | Textures, image views with validated sub-ranges, samplers, and the interim `GpuMemory` allocator |
-| `tpt-prism` | Umbrella crate that re-exports the five crates above |
+| `tpt-prism` | Umbrella crate that re-exports the five crates above, with a `prelude` |
+| `tpt-prism-gpu` | Native backends: Vulkan (Windows, Linux), DX12 (Windows) and Metal (macOS) |
+
+Each crate has its own README and CHANGELOG.
 
 ## Status
 
-The backend-agnostic layers are implemented and tested. The Vulkan, Metal and
-DX12 platform backends are not written yet. See [todo.md](todo.md) for the
-full plan and what remains.
+The backend-agnostic layers are implemented and tested. Vulkan and DX12 run on
+Windows: clear, triangle, textured quad and depth-tested cube. Linux and macOS
+are checked by CI. The Metal backend compiles for macOS but has not been run.
+See [todo.md](todo.md) for the full plan and what remains.
 
 ## v1.0 scope
 

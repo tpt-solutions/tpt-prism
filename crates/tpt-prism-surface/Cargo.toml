@@ -10,6 +10,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["window", "swapchain", "gpu", "surface", "presentation"]
+categories = ["rendering::graphics-api", "gui"]
 
 [dependencies]
 # Host window handles (MIT OR Apache-2.0, no build script, no FFI of its own).

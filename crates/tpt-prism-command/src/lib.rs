@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! Command recording (spec 3.3, 2.4.1).
-//!
-//! [`CommandEncoder`] is a type-state machine: `Idle`, `InRenderPass` and
-//! `InComputePass`. Calling `draw` outside a render pass does not compile:
-//!
-//! ```compile_fail
-//! use tpt_prism_command::CommandEncoder;
-//! // `draw` exists only on `CommandEncoder<'_, InRenderPass>`.
-//! let mut encoder = CommandEncoder::new();
-//! encoder.draw(3, 1);
-//! ```
-//!
-//! Recording produces a list of [`Command`]s. A backend translates that list
-//! into native command buffers. Validation happens in the types, not at
-//! runtime.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 TPT Solutions
 
-//! Render passes, framebuffers and graphics pipelines (spec 3.2).
-//!
-//! Every [`RenderPass`] carries an invariant lifetime brand `'b`. A
-//! [`GraphicsPipeline`] and a [`Framebuffer`] created from a render pass carry
-//! the same brand, so using a pipeline with a different render pass is a
-//! compile-time error. A brand is only available inside the closure passed to
-//! [`with_render_pass`], so it cannot be forged.
-//!
-//! Dynamic rendering is not provided (spec 4). Only explicit render passes and
-//! framebuffers exist.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
