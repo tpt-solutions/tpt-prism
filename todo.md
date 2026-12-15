@@ -15,6 +15,8 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - **Publish order (decided):** `tpt-prism-contracts`, `tpt-prism-image`, `tpt-prism-surface`, `tpt-prism-pipeline`, `tpt-prism-command`, then `tpt-prism`. This follows the dependency graph. Nothing has been published.
 - **Vulkan FFI (decided 2026-12-15):** `ash` 0.38 is the Vulkan binding. It is generated upstream from `vk.xml`, MIT OR Apache-2.0, and has no build script of its own. No local bindgen output is committed.
 - **Metal FFI (decided 2026-12-15):** `objc2-metal` and `objc2-quartz-core` (MIT OR Apache-2.0 OR Zlib), macOS targets only. Chosen over local bindgen, which needs Xcode headers and so cannot run on Windows. The `objc2` build script is allowlisted: it only emits `cfg` flags.
+- **FFI contracts (decided 2026-12-15):** spec 3.5 applies `requires!`/`ensures!` to the unsafe FFI boundary, and `Result` stays for input the caller controls. Each Rust-side invariant that an unsafe call relies on becomes a debug-checked contract: memory mapping bounds and slice length, descriptor heap bounds, and swapchain image index range. Raw FFI return codes stay `Result`, because the driver reports them at runtime.
+- **Registry ids (decided 2026-12-16):** render passes, pipelines and bind groups get content-hash ids (FNV-1a over their description, shader bytes and state). An identical description gives the same id, so a renderer can rebuild these every frame without growing the registry. Each backend skips registration for an id it already holds. Limit: a 64-bit hash collision is not detected. Distinct clear colours add one render-pass entry each.
 - **Deny list:** cargo-deny 0.20 removed `licenses.deny`. GPL, AGPL, LGPL and MPL are denied by omission, because they are not in `allow`.
 
 ---
@@ -155,13 +157,13 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 ## Phase 5: tpt-nova-render Migration (Weeks 17-24)
 
-- [ ] Add a feature flag in `tpt-nova-render` to switch between wgpu and tpt-prism plus tpt-matrix
-- [ ] Port the PBR pipeline to pre-compiled shaders and tpt-prism APIs
-- [ ] Port the Sprite pipeline to pre-compiled shaders and tpt-prism APIs
+- [x] Add a feature flag in `tpt-nova-render` to switch between wgpu and tpt-prism plus tpt-matrix. Done in `tpt-nova` (`c:\Programming\tpt-nova`, uncommitted): `wgpu-backend` is the default, `prism-backend` is the tpt-prism cube renderer. The prism build has no wgpu or naga in its tree, checked with `cargo tree`. tpt-matrix is not yet part of it. The prism backend draws lit cubes and sprites and runs on DX12 and Vulkan on Windows (Intel Iris Xe). Vulkan SPIR-V comes from `glslangValidator` 1.4.363.0 (Vulkan SDK), compiled from the GLSL twins in `shaders/src`. On Vulkan the nova backend flips clip-space Y, because Vulkan has +Y down. The Linux Vulkan branch is still not type-checked on this machine. wgpu is a temporary benchmark baseline only: its tree has five Apache-only crates (`codespan-reporting`, `gl_generator`, `glutin_wgl_sys`, `khronos_api`, `spirv`) and pulls in `naga`, which is banned. Remove the feature and the wgpu dependency after the benchmarks on lines 162-163 are recorded
+- [ ] Port the PBR pipeline to pre-compiled shaders and tpt-prism APIs. Stage 1 done: the lit cube reads its directional light from the ECS `Light` (default: the previous fixed light), verified on DX12 and Vulkan (0 validation errors). Stage 2 done: a 1024² shadow map from the light (orthographic, depth-only pass into an offscreen `Depth32Float` target, then a barrier to shader-read), sampled in the lit cube shader; the offscreen framebuffer, barriers and depth-only pass are in tpt-prism. Verified on DX12 (exit 0, 300 frames) and Vulkan (exit 0, 300 frames, 0 validation errors). The Vulkan image now sizes its allocation from the driver's requirement (`Device::texture_bytes`), since the driver needed 4.7 MB for the 4 MB depth image. The wgpu PBR path is Lambert plus ambient with a shadow map; there is no metallic-roughness model to port.
+- [x] Port the Sprite pipeline to pre-compiled shaders and tpt-prism APIs. Alpha-blended sprites with one atlas, drawn over the cubes. Verified by screenshot on DX12 and Vulkan on Windows. Vulkan validation is clean (0 errors) on the cube and sprite scene. The two Vulkan issues found during the port are fixed: the render-finished semaphore is now one per swapchain image, and descriptor set layouts are registered once, which removes the double destroy that caused the teardown crash (`C0000374`).
 - [ ] Integrate `tpt-matrix` by implementing `GpuMemory` (replaces the interim allocator)
-- [ ] Benchmark startup time against wgpu
-- [ ] Benchmark binary size against wgpu
-- [ ] Record results and confirm or revise the claimed wins
+- [x] Benchmark startup time against wgpu. Cube scene only, Windows (DX12 for both backends), Intel Iris Xe, release builds of `cube_bench` in `tpt-nova`, 15 runs each with one frame. Median process wall time: prism 241 ms (min 204, max 316), wgpu 427 ms (min 326, max 514). Median `Renderer::new` (window + device + pipelines): prism 155 ms, wgpu 258 ms. Re-measured after the lit cube shader was added: prism process startup not re-run; in-process `cube_bench` init median 124 ms (min 106, max 325) over 15 runs
+- [x] Benchmark binary size against wgpu. Release `cube_bench.exe`, unstripped, default profile: prism 383,488 bytes, wgpu 7,122,944 bytes (about 18x smaller). After adding the lit cube and sprite shaders and sprite drawing: prism 399,360 bytes
+- [ ] Record results and confirm or revise the claimed wins. Partly done: the two measurements above are the only ones. The prism side draws cubes only, so the comparison does not yet cover the full renderer, and the spec's claims are not re-checked
 
 **Milestone**
 - [ ] tpt-nova runs entirely on the pure-MIT, zero-build-script, formally-contracted TPT GPU stack
@@ -171,7 +173,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 ## Phase 6: Hardening & v1.0 Release
 
 - [ ] Run the full cross-platform CI matrix (Windows, Linux X11 and Wayland, macOS) on every backend
-- [ ] Audit every `requires` and `ensures` contract against the spec. Partial: contracts exist for the allocator, `upload`, uniform matrices, bind-group indices and draw recording, as spec 2.4.2 requires. Open: spec 3.5 asks for contracts on all unsafe FFI boundaries, and `tpt-prism-gpu` uses `Result` errors there instead of `requires!`/`ensures!`. Decide whether the FFI boundary needs contracts.
+- [x] Audit every `requires` and `ensures` contract against the spec. Contracts exist for the allocator, `upload`, uniform matrices, bind-group indices and draw recording (spec 2.4.2). FFI boundary decided (see Decisions) and added: `requires!`/`ensures!` on both backends' memory `map`, the DX12 descriptor allocator, and both swapchains' `acquire_next_image`. Verified by `cargo test` and clippy in debug builds on Windows only; the Linux and macOS builds are unchecked.
 - [x] Audit the dependency tree against `deny.toml` and the dual-licence rule (zero external dependencies; `cargo deny` licences, bans and sources pass)
 - [x] Confirm no `build.rs` and no runtime shader compiler remain
 - [x] Confirm the v1.0 exclusion list (spec 4) is not violated: no ray tracing, mesh shaders, tessellation, geometry shaders, dynamic rendering, dual-source blending, or multi-GPU
