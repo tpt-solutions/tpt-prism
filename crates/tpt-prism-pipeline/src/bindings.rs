@@ -117,8 +117,6 @@ pub struct BindGroup<'v> {
     resources: Vec<(u32, BindingResource<'v>)>,
 }
 
-static NEXT_BIND_GROUP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 impl<'v> BindGroup<'v> {
     /// Builds a bind group that fills every slot of `layout` exactly once.
     ///
@@ -149,10 +147,13 @@ impl<'v> BindGroup<'v> {
                 });
             }
         }
-        Ok(Self {
-            id: NEXT_BIND_GROUP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            resources,
-        })
+        // Content id: the same layout and resources give the same id, so a group
+        // rebuilt each frame is recognised as one the device already holds.
+        let id = crate::fnv1a(
+            crate::FNV_OFFSET,
+            format!("{layout:?}|{resources:?}").as_bytes(),
+        );
+        Ok(Self { id, resources })
     }
 
     /// Unique identifier, used when recording commands.

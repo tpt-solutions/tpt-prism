@@ -23,6 +23,58 @@ fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a over `bytes`, continuing from `seed`.
+pub(crate) fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(seed, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+}
+
+/// Content id of a render pass. Equal descriptions get equal ids, so a frame that
+/// rebuilds its pass gets the id its pipelines were registered under.
+/// Content id of a framebuffer made from views: the render pass id and, for each
+/// view, the texture's memory range and the view's subresource range.
+fn framebuffer_id(render_pass: u64, views: &[ImageView<'_>]) -> u64 {
+    let mut h = fnv1a(FNV_OFFSET, &render_pass.to_le_bytes());
+    for view in views {
+        let a = view.texture().allocation();
+        h = fnv1a(h, &a.offset().to_le_bytes());
+        h = fnv1a(h, &a.size().to_le_bytes());
+        h = fnv1a(h, format!("{:?}", view.range()).as_bytes());
+    }
+    h
+}
+
+fn render_pass_id(desc: &RenderPassDesc) -> u64 {
+    fnv1a(FNV_OFFSET, format!("{desc:?}").as_bytes())
+}
+
+/// Content id of a pipeline: its shader bytes, state and render pass id. Equal
+/// inputs give equal ids, so a frame that rebuilds its pipeline reuses the
+/// native object registered under that id.
+fn pipeline_id(desc: &GraphicsPipelineDesc, render_pass: u64) -> u64 {
+    let mut h = fnv1a(FNV_OFFSET, &render_pass.to_le_bytes());
+    for shader in [desc.vertex_shader, desc.fragment_shader] {
+        h = fnv1a(h, shader.spirv);
+        h = fnv1a(h, shader.msl);
+        h = fnv1a(h, shader.dxil);
+    }
+    let state = (
+        &desc.vertex_input,
+        &desc.rasterization,
+        &desc.depth_stencil,
+        &desc.color_blend,
+        &desc.viewport,
+        &desc.scissor,
+        desc.subpass,
+        &desc.bind_group_layouts,
+    );
+    fnv1a(h, format!("{state:?}").as_bytes())
+}
+
 /// What the pass does with an attachment on entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadOp {
@@ -149,9 +201,10 @@ pub fn with_render_pass<R>(
             }
         }
     }
+    let id = render_pass_id(&desc);
     Ok(f(RenderPass {
         desc,
-        id: next_id(),
+        id,
         _brand: PhantomData,
     }))
 }
@@ -210,9 +263,9 @@ impl<'b> RenderPass<'b> {
             }
         }
         Ok(Framebuffer {
-            views,
+            id: framebuffer_id(self.id, &views),
             extent: extent.unwrap_or((1, 1)),
-            id: next_id(),
+            views,
             external: false,
             _brand: PhantomData,
         })
@@ -263,7 +316,7 @@ impl<'b> RenderPass<'b> {
         }
         desc.vertex_input.validate()?;
         Ok(GraphicsPipeline {
-            id: next_id(),
+            id: pipeline_id(&desc, self.id),
             render_pass: self.id,
             desc,
             _brand: PhantomData,
@@ -281,10 +334,18 @@ pub struct Framebuffer<'b, 'v> {
     _brand: Brand<'b>,
 }
 
-impl Framebuffer<'_, '_> {
-    /// Unique identifier, used when recording commands.
+impl<'v> Framebuffer<'_, 'v> {
+    /// Unique identifier, used when recording commands. For framebuffers made from
+    /// views, the id is a content hash of the pass and the views' texture ranges, so
+    /// the same framebuffer has the same id each frame.
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The views bound to this framebuffer, in attachment order. Empty for external
+    /// framebuffers.
+    pub fn views(&self) -> &[ImageView<'v>] {
+        &self.views
     }
 
     /// Shared extent of all attachments.
@@ -786,13 +847,34 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_and_framebuffer_ids_are_unique() {
+    fn identical_pipelines_share_an_id() {
         with_render_pass(RenderPassDesc::default(), |rp| {
             let a = rp.create_graphics_pipeline(pipeline_desc()).unwrap();
             let b = rp.create_graphics_pipeline(pipeline_desc()).unwrap();
+            assert_eq!(a.id(), b.id());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn changed_pipeline_state_gets_a_new_id() {
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let a = rp.create_graphics_pipeline(pipeline_desc()).unwrap();
+            let mut changed = pipeline_desc();
+            changed.viewport.width += 1.0;
+            let b = rp.create_graphics_pipeline(changed).unwrap();
             assert_ne!(a.id(), b.id());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn identical_render_passes_share_an_id() {
+        let mut first = 0;
+        let mut second = 0;
+        with_render_pass(RenderPassDesc::default(), |rp| first = rp.id()).unwrap();
+        with_render_pass(RenderPassDesc::default(), |rp| second = rp.id()).unwrap();
+        assert_eq!(first, second);
     }
 }
 

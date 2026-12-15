@@ -64,6 +64,9 @@ impl MetalDevice {
     /// # Errors
     /// Fails for other attachment counts, formats or depth attachments.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
+        if self.render_passes.borrow().contains_key(&pass.id()) {
+            return Ok(());
+        }
         let desc = pass.desc();
         let [color] = desc.color_attachments.as_slice() else {
             return Err(GpuError::Unsupported(
