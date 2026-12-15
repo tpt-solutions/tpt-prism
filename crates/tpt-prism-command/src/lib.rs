@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use tpt_prism_contracts::requires;
 use tpt_prism_contracts::{Idle, InComputePass, InRenderPass, State};
 use tpt_prism_image::memory::{Allocation, StorageBuffer};
+use tpt_prism_image::Texture;
 use tpt_prism_pipeline::bindings::{BindGroup, MAX_BIND_GROUPS};
 use tpt_prism_pipeline::{Brand, Framebuffer, GraphicsPipeline, RenderPass};
 
@@ -22,9 +23,26 @@ pub enum IndexType {
     U32,
 }
 
+/// How a texture is used next. Used by [`CommandEncoder::transition_texture`] to move
+/// an image between a depth target and a shader input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageUsage {
+    /// Written as a depth attachment by a render pass. Requires a depth format.
+    DepthTarget,
+    /// Read by shaders through a bind group.
+    ShaderRead,
+}
+
 /// One recorded command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    /// Moves a texture to the state needed by `usage`, between render passes.
+    TransitionTexture {
+        /// Texture memory.
+        allocation: Allocation,
+        /// The usage the texture is moved to.
+        usage: ImageUsage,
+    },
     /// Starts a render pass on a framebuffer.
     BeginRenderPass {
         /// Render pass id.
@@ -91,6 +109,12 @@ impl CommandBuffer {
     pub fn commands(&self) -> &[Command] {
         &self.commands
     }
+
+    /// Appends `other`'s commands after this buffer's, so several passes can be
+    /// submitted together.
+    pub fn extend(&mut self, other: CommandBuffer) {
+        self.commands.extend(other.commands);
+    }
 }
 
 /// Records commands in state `S`, for the brand `'b` of one render pass.
@@ -135,6 +159,17 @@ impl<'b> CommandEncoder<'b, Idle> {
             framebuffer: framebuffer.id(),
         });
         self.transition()
+    }
+
+    /// Moves `texture` to the state `usage` needs. Call between render passes: a
+    /// pass that writes the texture as a depth target must be followed by a
+    /// transition to [`ImageUsage::ShaderRead`] before a pass samples it.
+    pub fn transition_texture(mut self, texture: &Texture, usage: ImageUsage) -> Self {
+        self.record(Command::TransitionTexture {
+            allocation: texture.allocation(),
+            usage,
+        });
+        self
     }
 
     /// Begins a compute pass. Compute is a stub in v1.0.
