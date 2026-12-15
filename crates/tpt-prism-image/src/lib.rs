@@ -126,8 +126,20 @@ fn byte_size(desc: &TextureDesc) -> u64 {
 }
 
 impl Texture {
-    /// Allocates a texture from `memory`.
+    /// Allocates a texture from `memory`, sized by its texel count.
     pub fn new<M: GpuMemory>(memory: &mut M, desc: TextureDesc) -> Result<Self, ImageError> {
+        Self::new_with_bytes(memory, desc, 0)
+    }
+
+    /// Allocates a texture from `memory` with at least `min_bytes` of storage. Use
+    /// the backend's requirement (for example `Device::texture_bytes` on Vulkan)
+    /// when the driver needs more than the texel count. The allocation is never
+    /// smaller than the texel count.
+    pub fn new_with_bytes<M: GpuMemory>(
+        memory: &mut M,
+        desc: TextureDesc,
+        min_bytes: u64,
+    ) -> Result<Self, ImageError> {
         if desc.width == 0 || desc.height == 0 {
             return Err(ImageError::ZeroExtent);
         }
@@ -141,7 +153,9 @@ impl Texture {
                 max,
             });
         }
-        let size = byte_size(&desc).next_multiple_of(TEXTURE_ALIGNMENT);
+        let size = byte_size(&desc)
+            .max(min_bytes)
+            .next_multiple_of(TEXTURE_ALIGNMENT);
         let allocation = memory.allocate(size, TEXTURE_ALIGNMENT)?;
         Ok(Self { desc, allocation })
     }
