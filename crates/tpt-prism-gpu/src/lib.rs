@@ -22,6 +22,10 @@ pub mod dx12;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod vulkan;
 
+/// Metal backend (macOS).
+#[cfg(target_os = "macos")]
+pub mod metal;
+
 /// Errors from native backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuError {

@@ -43,7 +43,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **FFI generation (spec 2.2)**
 - [x] Generate and commit Vulkan FFI: surface and swapchain extensions only (`ash` 0.38 bindings, generated upstream from `vk.xml`; see Decisions)
-- [ ] Generate and commit Metal FFI for `CAMetalLayer` (`objc2-metal` and `objc2-quartz-core` added for macOS targets; see Decisions. Backend code not written yet)
+- [x] Generate and commit Metal FFI for `CAMetalLayer` (`objc2-metal` and `objc2-quartz-core` for macOS targets, see Decisions; compile-checked for macOS)
 - [x] Generate and commit DX12 FFI for swapchain (not generated locally: the `windows` crate 0.62 provides the bindings, MIT OR Apache-2.0, no build script; see Decisions)
 - [ ] Confirm `cargo build` works with no C toolchain installed on each platform
 
@@ -54,9 +54,9 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Core types (spec 3.1, 2.4.1)**
 - [x] Define raw window and display handle input (`raw-window-handle` 0.6, MIT OR Apache-2.0 OR Zlib). `Surface::from_window` takes any `HasWindowHandle + HasDisplayHandle`; `WindowHandle::from_raw` converts the crate's types. The internal `WindowHandle` enum stays as the backend-facing form.
-- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan and DX12 on Windows verified; Linux Vulkan compile-checked only; Metal not started)
-- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (Win32 surfaces verified for Vulkan and DX12; Linux compile-checked only; macOS not started)
-- [ ] Implement `Swapchain` creation and recreation (Vulkan and DX12 swapchains on Windows verified; Metal pending)
+- [ ] Implement device and queue bootstrap for Vulkan, Metal and DX12 (Vulkan and DX12 on Windows verified; Linux Vulkan compile-checked only; Metal `MetalDevice` written and compile-checked for macOS, not run)
+- [ ] Implement `Surface` for Windows (HWND), Linux (X11 and Wayland) and macOS (`CAMetalLayer`) (Win32 surfaces verified for Vulkan and DX12; Linux compile-checked only; macOS `CAMetalLayer` attached to the view in `MetalSwapchain::new`, compile-checked only)
+- [ ] Implement `Swapchain` creation and recreation (Vulkan and DX12 swapchains on Windows verified; Metal `MetalSwapchain` written, compile-checked for macOS, not run)
 - [x] Implement `PresentMode`: `VSync`, `Immediate`, `Mailbox`
 - [x] Define type-state lifecycle: `Acquired` → `Rendered` → `Presented`
 - [x] Implement `Swapchain::acquire_next_image()` returning `ImageIndex`
@@ -65,7 +65,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Confirm no hidden frame pacing or automatic resize logic (spec 2.5)
 
 **Milestone**
-- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS (Vulkan and DX12 on Windows verified at about 60 fps; Linux unrun; macOS not started)
+- [ ] Open a window and clear the screen to a solid colour at 60fps on Windows, Linux and macOS (Vulkan and DX12 on Windows verified at about 60 fps; Linux unrun; macOS clear path written, compile-checked only; no macOS window example yet)
 
 ---
 

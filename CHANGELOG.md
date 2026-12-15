@@ -11,7 +11,7 @@ All notable changes to tpt-prism are recorded here. The format follows
   provides raw handles, and `WindowHandle::from_raw` converts them. Missing `HINSTANCE` and mismatched kinds are rejected.
 - Depth in swapchain render passes on Vulkan and DX12: the swapchain owns a `Depth32Float` buffer that is recreated on resize. `RenderPassDesc::clear_depth` sets the depth clear value. DX12 pipelines take depth test, write and compare state. Verified on Windows by the cube examples.
 - Kani proofs (allocator non-overlap, draw recording) pass under `cargo kani` on Linux (WSL Ubuntu 24.04).
-- `objc2-metal` and `objc2-quartz-core` added as macOS-only dependencies (Metal FFI decision in `todo.md`). No Metal backend code yet.
+- Metal backend (macOS, `tpt-prism-gpu::metal`): `MetalDevice` (system device, command queue, host `NSView`), `MetalSwapchain` (`CAMetalLayer` on the view, drawable per frame) and clear passes. Compile-checked for `aarch64-apple-darwin`; not run on macOS. Pipelines and draws are not supported yet, and triangle needs offline `.metallib` shaders.
 - Linux and macOS `cargo check` and `clippy -D warnings` pass for the whole workspace (checked locally; CI not yet run).
 - Cube examples (`cube`, `dx12_cube`): depth-tested, textured, rotating cube with a 36-index mesh. `Mat4::rotation_x` added. Verified on Windows with screenshots.
 - Textured-quad examples (Vulkan and DX12) load `examples/assets/checker.png` with the `png` crate (dev-dependency only).
