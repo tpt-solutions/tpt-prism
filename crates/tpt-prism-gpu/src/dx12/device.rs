@@ -16,14 +16,15 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
+use tpt_prism_contracts::{ensures, requires};
 use tpt_prism_image::memory::{
     Allocation, Bounds, GpuMemory, MemoryError, RangeAllocator, StorageBuffer,
 };
 use tpt_prism_image::{Format, SubresourceRange, Texture, TextureDesc};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
-    BlendState, CompareOp, CullMode, DepthStencilState, FrontFace, GraphicsPipeline, RenderPass,
-    VertexFormat,
+    BlendState, CompareOp, CullMode, DepthStencilState, Framebuffer, FrontFace, GraphicsPipeline,
+    RenderPass, VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
 use windows::core::{Interface, PCSTR, PCWSTR};
@@ -34,8 +35,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_FLOAT,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_UNKNOWN,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIAdapter1, IDXGIFactory4, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -49,6 +50,8 @@ use crate::GpuError;
 const SRV_DESCRIPTORS: u32 = 1024;
 /// Shader-visible sampler descriptors.
 const SAMPLER_DESCRIPTORS: u32 = 256;
+/// Depth-stencil views for offscreen framebuffers. Not shader-visible.
+const DSV_DESCRIPTORS: u32 = 64;
 /// Uniform buffers must be bound at 256-byte alignment and sized in 256-byte units.
 const UNIFORM_ALIGNMENT: u64 = 256;
 /// Copy offsets into a buffer used as a texture source must be 512-byte aligned.
@@ -146,7 +149,34 @@ fn alloc_descriptors(cursor: &Cell<u32>, capacity: u32, count: u32) -> Result<u3
         return Err(GpuError::Unsupported("descriptor heap is full"));
     }
     cursor.set(start + count);
+    ensures!(
+        cursor.get() <= capacity,
+        "descriptor cursor must stay inside the heap"
+    );
     Ok(start)
+}
+
+/// True for depth attachment formats, which use typeless resources on DX12.
+fn is_depth(format: Format) -> bool {
+    matches!(format, Format::Depth32Float)
+}
+
+/// The shader resource view of a texture. Depth textures are typeless, so their
+/// view names `R32_FLOAT` explicitly; other textures use the default view.
+fn srv_desc(format: Format) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    is_depth(format).then_some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    })
 }
 
 fn create_heap(
@@ -221,15 +251,28 @@ impl GpuMemory for Dx12Memory {
         if !self.0.ranges.borrow().contains(allocation) {
             return Err(MemoryError::UnknownAllocation);
         }
+        let capacity = self.0.capacity;
+        requires!(
+            allocation
+                .offset()
+                .checked_add(allocation.size())
+                .is_some_and(|end| end <= capacity),
+            "mapped range must lie inside the memory block"
+        );
         // SAFETY: `mapped` points at a live mapping of `capacity` bytes, and the
         // allocation is live, so the range lies inside the mapping and is not
         // handed out twice through this allocator.
-        Ok(unsafe {
+        let region = unsafe {
             std::slice::from_raw_parts_mut(
                 self.0.mapped.add(allocation.offset() as usize),
                 allocation.size() as usize,
             )
-        })
+        };
+        ensures!(
+            region.len() as u64 == allocation.size(),
+            "mapped slice must cover exactly the allocation"
+        );
+        Ok(region)
     }
 
     fn bounds(&self) -> Bounds {
@@ -271,6 +314,15 @@ pub(crate) struct PipelineEntry {
 pub(crate) struct TextureEntry {
     pub(crate) resource: ID3D12Resource,
     pub(crate) desc: TextureDesc,
+    /// State the resource is in after the last command recorded for it.
+    pub(crate) state: Cell<D3D12_RESOURCE_STATES>,
+}
+
+/// An offscreen framebuffer: the depth-stencil view of a texture.
+pub(crate) struct FramebufferEntry {
+    pub(crate) dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// Key `(offset, size)` of the texture the view refers to.
+    pub(crate) target: (u64, u64),
 }
 
 /// Descriptor blocks of a bind group, if the layout has such entries.
@@ -288,6 +340,8 @@ pub(crate) struct Registry {
     pub(crate) buffers: HashSet<(u64, u64)>,
     /// Keyed by allocation `(offset, size)`.
     pub(crate) textures: HashMap<(u64, u64), TextureEntry>,
+    /// Keyed by the framebuffer's content id.
+    pub(crate) framebuffers: HashMap<u64, FramebufferEntry>,
     pub(crate) bind_groups: HashMap<u64, BindGroupEntry>,
 }
 
@@ -308,6 +362,10 @@ pub struct Dx12Device {
     sampler_cursor: Cell<u32>,
     pub(crate) srv_increment: u32,
     pub(crate) sampler_increment: u32,
+    /// Depth-stencil views of offscreen framebuffers. Not shader-visible.
+    pub(crate) dsv_heap: ID3D12DescriptorHeap,
+    dsv_cursor: Cell<u32>,
+    pub(crate) dsv_increment: u32,
     pub(crate) memory: Rc<MemoryBlock>,
     pub(crate) registry: RefCell<Registry>,
 }
@@ -356,6 +414,20 @@ impl Dx12Device {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
             SAMPLER_DESCRIPTORS,
         )?;
+        let dsv_heap = {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: DSV_DESCRIPTORS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: the description is complete.
+            unsafe { device.CreateDescriptorHeap(&desc) }
+                .map_err(hr("CreateDescriptorHeap (DSV)"))?
+        };
+        // SAFETY: plain query.
+        let dsv_increment =
+            unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) };
         // SAFETY: plain query.
         let srv_increment = unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -412,6 +484,9 @@ impl Dx12Device {
             sampler_cursor: Cell::new(0),
             srv_increment,
             sampler_increment,
+            dsv_heap,
+            dsv_cursor: Cell::new(0),
+            dsv_increment,
             memory,
             registry: RefCell::new(Registry::default()),
         }))
@@ -495,13 +570,26 @@ impl Dx12Device {
     /// # Errors
     /// Fails for multiple colour attachments or any other depth format.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
+        // Ids are content hashes, so a registered id is the same description again.
+        if self
+            .registry
+            .borrow()
+            .render_passes
+            .contains_key(&pass.id())
+        {
+            return Ok(());
+        }
         let desc = pass.desc();
-        let [color] = desc.color_attachments.as_slice() else {
-            return Err(GpuError::Unsupported(
-                "DX12 passes need one colour attachment",
-            ));
+        // A depth-only pass (no colour) is allowed; its format is DXGI_FORMAT_UNKNOWN.
+        let (format, color_count) = match desc.color_attachments.as_slice() {
+            [] => (DXGI_FORMAT_UNKNOWN, 0),
+            [color] => (dxgi_format(color.format)?, 1),
+            _ => {
+                return Err(GpuError::Unsupported(
+                    "DX12 passes need at most one colour attachment",
+                ))
+            }
         };
-        let format = dxgi_format(color.format)?;
         let has_depth = match desc.depth_attachment {
             None => false,
             Some(depth) if depth.format == Format::Depth32Float => true,
@@ -512,7 +600,7 @@ impl Dx12Device {
             RenderPassEntry {
                 clear: desc.clear_color,
                 format,
-                color_count: 1,
+                color_count,
                 has_depth,
                 clear_depth: desc.clear_depth,
             },
@@ -541,6 +629,16 @@ impl Dx12Device {
         Ok(())
     }
 
+    /// Bytes the driver needs for a texture described by `desc`. DX12 commits each
+    /// texture as its own resource, so the texel count is enough and this returns 0
+    /// (no extra storage). Same signature as the Vulkan device.
+    ///
+    /// # Errors
+    /// Never fails on DX12.
+    pub fn texture_bytes(&self, _desc: &TextureDesc) -> Result<u64, GpuError> {
+        Ok(0)
+    }
+
     /// Registers a texture: creates its committed resource in `COPY_DEST` state.
     ///
     /// # Errors
@@ -552,23 +650,41 @@ impl Dx12Device {
             return Ok(());
         }
         let desc = texture.desc();
+        // Depth textures are typeless so one resource can be a depth-stencil view
+        // (D32_FLOAT) and a shader resource (R32_FLOAT).
+        let depth = is_depth(desc.format);
         let resource_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: desc.width as u64,
             Height: desc.height,
             DepthOrArraySize: desc.array_layers as u16,
             MipLevels: desc.mip_levels as u16,
-            Format: dxgi_format(desc.format)?,
+            Format: if depth {
+                DXGI_FORMAT_R32_TYPELESS
+            } else {
+                dxgi_format(desc.format)?
+            },
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: if depth {
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
             ..Default::default()
         };
         let heap_props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
+        };
+        // Colour textures wait for their upload (COPY_DEST); depth textures start as depth targets.
+        let initial = if depth {
+            D3D12_RESOURCE_STATE_DEPTH_WRITE
+        } else {
+            D3D12_RESOURCE_STATE_COPY_DEST
         };
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: the descriptions are complete; the out pointer is valid.
@@ -577,17 +693,93 @@ impl Dx12Device {
                 &heap_props,
                 D3D12_HEAP_FLAG_NONE,
                 &resource_desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                initial,
                 None,
                 &mut resource,
             )
         }
         .map_err(hr("CreateCommittedResource (texture)"))?;
         let resource = resource.ok_or(GpuError::Unsupported("driver returned no texture"))?;
+        self.registry.borrow_mut().textures.insert(
+            key,
+            TextureEntry {
+                resource,
+                desc,
+                state: Cell::new(initial),
+            },
+        );
+        Ok(())
+    }
+
+    /// Registers an offscreen framebuffer: a depth-only pass writing one depth texture.
+    /// Ids are content hashes, so a registered framebuffer is kept, not created again.
+    ///
+    /// # Errors
+    /// Fails if the pass is not depth-only, the view's texture is not a registered
+    /// `Depth32Float` texture, or the depth-stencil view cannot be created.
+    pub fn register_framebuffer(
+        &self,
+        framebuffer: &Framebuffer<'_, '_>,
+        pass: &RenderPass<'_>,
+    ) -> Result<(), GpuError> {
+        if self
+            .registry
+            .borrow()
+            .framebuffers
+            .contains_key(&framebuffer.id())
+        {
+            return Ok(());
+        }
+        let [view] = framebuffer.views() else {
+            return Err(GpuError::Unsupported(
+                "DX12 offscreen framebuffers take one depth view",
+            ));
+        };
+        let allocation = view.texture().allocation();
+        let key = (allocation.offset(), allocation.size());
+        let resource = {
+            let reg = self.registry.borrow();
+            let pass_entry = reg
+                .render_passes
+                .get(&pass.id())
+                .ok_or(GpuError::NotRegistered {
+                    kind: "render pass",
+                })?;
+            if !pass_entry.has_depth || pass_entry.color_count != 0 {
+                return Err(GpuError::Unsupported(
+                    "DX12 offscreen passes must be depth-only",
+                ));
+            }
+            let tex = reg
+                .textures
+                .get(&key)
+                .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+            if tex.desc.format != Format::Depth32Float {
+                return Err(GpuError::Unsupported(
+                    "DX12 offscreen target must be Depth32Float",
+                ));
+            }
+            tex.resource.clone()
+        };
+        let slot = alloc_descriptors(&self.dsv_cursor, DSV_DESCRIPTORS, 1)?;
+        let dsv = cpu_handle(&self.dsv_heap, slot, self.dsv_increment);
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        };
+        // SAFETY: the resource is alive and registered; the descriptor is in the DSV heap.
+        unsafe {
+            self.device
+                .CreateDepthStencilView(&resource, Some(&dsv_desc), dsv)
+        };
         self.registry
             .borrow_mut()
-            .textures
-            .insert(key, TextureEntry { resource, desc });
+            .framebuffers
+            .insert(framebuffer.id(), FramebufferEntry { dsv, target: key });
         Ok(())
     }
 
@@ -689,7 +881,11 @@ impl Dx12Device {
                 ManuallyDrop::drop(&mut src.pResource);
             }
             Ok(())
-        })
+        })?;
+        if let Some(entry) = self.registry.borrow().textures.get(&image_key) {
+            entry.state.set(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        Ok(())
     }
 
     /// Registers a pipeline: root signature, pipeline state object and viewport.
@@ -698,6 +894,14 @@ impl Dx12Device {
     /// Fails on stencil state (not yet supported on DX12), a missing render pass,
     /// missing DXIL, or a driver rejection of the root signature or state.
     pub fn register_pipeline(&self, pipeline: &GraphicsPipeline<'_>) -> Result<(), GpuError> {
+        if self
+            .registry
+            .borrow()
+            .pipelines
+            .contains_key(&pipeline.id())
+        {
+            return Ok(());
+        }
         let desc = pipeline.desc();
         if desc.depth_stencil.is_some_and(|ds| ds.stencil.is_some()) {
             return Err(GpuError::Unsupported("stencil state on DX12"));
@@ -861,7 +1065,7 @@ impl Dx12Device {
                 NumElements: inputs.len() as u32,
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
+            NumRenderTargets: if format == DXGI_FORMAT_UNKNOWN { 0 } else { 1 },
             DSVFormat: if has_depth {
                 DXGI_FORMAT_D32_FLOAT
             } else {
@@ -873,7 +1077,9 @@ impl Dx12Device {
             },
             ..Default::default()
         };
-        pso_desc.RTVFormats[0] = format;
+        if format != DXGI_FORMAT_UNKNOWN {
+            pso_desc.RTVFormats[0] = format;
+        }
         // SAFETY: the description and the input elements are alive for the call.
         let pso: Result<ID3D12PipelineState, _> =
             unsafe { self.device.CreateGraphicsPipelineState(&pso_desc) };
@@ -921,6 +1127,9 @@ impl Dx12Device {
         group: &BindGroup<'_>,
         layout: &BindGroupLayout,
     ) -> Result<(), GpuError> {
+        if self.registry.borrow().bind_groups.contains_key(&group.id()) {
+            return Ok(());
+        }
         let resources = group.resources();
         let find = |binding: u32| {
             resources
@@ -994,11 +1203,14 @@ impl Dx12Device {
                         return Err(GpuError::Unsupported("image views of a sub-range"));
                     }
                     let slot = srv_base.unwrap_or(0) + srv_slot;
-                    // SAFETY: the texture resource is alive and registered.
+                    let srv = srv_desc(tex.desc.format);
+                    // SAFETY: the texture resource is alive and registered; `srv` is
+                    // complete for typeless depth resources and `None` otherwise.
                     unsafe {
                         self.device.CreateShaderResourceView(
                             &tex.resource,
-                            None,
+                            srv.as_ref()
+                                .map(|d| d as *const D3D12_SHADER_RESOURCE_VIEW_DESC),
                             cpu_handle(&self.srv_heap, slot, self.srv_increment),
                         )
                     };

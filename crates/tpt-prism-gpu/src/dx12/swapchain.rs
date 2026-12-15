@@ -7,7 +7,8 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use tpt_prism_command::{Command, CommandBuffer, IndexType};
+use tpt_prism_command::{Command, CommandBuffer, ImageUsage, IndexType};
+use tpt_prism_contracts::ensures;
 use tpt_prism_surface::{PresentMode, SurfaceError, SwapchainBackend, SwapchainDesc};
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
@@ -264,12 +265,45 @@ impl Dx12Swapchain {
         unsafe { list.SetDescriptorHeaps(&heaps) };
 
         let mut pipeline: Option<&PipelineEntry> = None;
+        let mut offscreen_open = false;
         for command in commands.commands() {
             match *command {
                 Command::BeginRenderPass {
                     render_pass,
-                    framebuffer: _,
+                    framebuffer,
                 } => {
+                    // An offscreen framebuffer (registered from a depth view) is a
+                    // depth-only pass; anything else targets this frame's back buffer.
+                    if let Some(off) = reg.framebuffers.get(&framebuffer) {
+                        let pass =
+                            reg.render_passes
+                                .get(&render_pass)
+                                .ok_or(GpuError::NotRegistered {
+                                    kind: "render pass",
+                                })?;
+                        let target = reg
+                            .textures
+                            .get(&off.target)
+                            .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+                        if target.state.get() != D3D12_RESOURCE_STATE_DEPTH_WRITE {
+                            return Err(GpuError::Binding(
+                                "offscreen target must be in DEPTH_WRITE (transition it first)",
+                            ));
+                        }
+                        // SAFETY: the list is recording; the view is alive in the DSV heap.
+                        unsafe {
+                            list.OMSetRenderTargets(0, None, false, Some(&off.dsv));
+                            list.ClearDepthStencilView(
+                                off.dsv,
+                                D3D12_CLEAR_FLAG_DEPTH,
+                                pass.clear_depth,
+                                0,
+                                None,
+                            );
+                        }
+                        offscreen_open = true;
+                        continue;
+                    }
                     let entry =
                         reg.render_passes
                             .get(&render_pass)
@@ -308,6 +342,11 @@ impl Dx12Swapchain {
                     release_barrier(barrier);
                 }
                 Command::EndRenderPass => {
+                    if offscreen_open {
+                        // An offscreen pass leaves its target in DEPTH_WRITE; no barrier.
+                        offscreen_open = false;
+                        continue;
+                    }
                     let barrier = transition(
                         backbuffer,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -316,6 +355,25 @@ impl Dx12Swapchain {
                     // SAFETY: as above.
                     unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
                     release_barrier(barrier);
+                }
+                Command::TransitionTexture { allocation, usage } => {
+                    let key = (allocation.offset(), allocation.size());
+                    let tex = reg
+                        .textures
+                        .get(&key)
+                        .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+                    let target = match usage {
+                        ImageUsage::DepthTarget => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        ImageUsage::ShaderRead => D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    };
+                    let before = tex.state.get();
+                    if before != target {
+                        let barrier = transition(&tex.resource, before, target);
+                        // SAFETY: the list is recording; the barrier is released below.
+                        unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+                        release_barrier(barrier);
+                        tex.state.set(target);
+                    }
                 }
                 Command::BeginComputePass | Command::EndComputePass => {
                     return Err(GpuError::Unsupported("compute passes on DX12"));
@@ -439,7 +497,12 @@ impl SwapchainBackend for Dx12Swapchain {
             .wait_for(self.last_submitted)
             .map_err(backend_error("waiting for the previous frame"))?;
         // SAFETY: plain query on a live swapchain.
-        Ok(unsafe { self.swapchain.GetCurrentBackBufferIndex() })
+        let index = unsafe { self.swapchain.GetCurrentBackBufferIndex() };
+        ensures!(
+            index < self.image_count(),
+            "acquired back buffer index must be inside the swapchain"
+        );
+        Ok(index)
     }
 
     fn submit(&mut self, index: u32, commands: &CommandBuffer) -> Result<(), SurfaceError> {
