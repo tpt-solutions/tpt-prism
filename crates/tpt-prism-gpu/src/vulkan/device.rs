@@ -15,14 +15,16 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use ash::{khr, vk, Device as AshDevice, Entry, Instance};
+use tpt_prism_command::ImageUsage;
+use tpt_prism_contracts::{ensures, requires};
 use tpt_prism_image::memory::{
     Allocation, Bounds, GpuMemory, MemoryError, RangeAllocator, StorageBuffer,
 };
-use tpt_prism_image::{Format, Texture, TEXTURE_ALIGNMENT};
+use tpt_prism_image::{Format, Texture, TextureDesc, TEXTURE_ALIGNMENT};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
-    AttachmentDesc, BlendState, CompareOp, CullMode, FrontFace, GraphicsPipeline, LoadOp,
-    RenderPass, StencilOp, StoreOp, VertexFormat,
+    AttachmentDesc, BlendState, CompareOp, CullMode, Framebuffer, FrontFace, GraphicsPipeline,
+    LoadOp, RenderPass, StencilOp, StoreOp, VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
 
@@ -58,6 +60,47 @@ pub(crate) struct ImageEntry {
     pub(crate) image: vk::Image,
     pub(crate) view: vk::ImageView,
     pub(crate) desc: tpt_prism_image::TextureDesc,
+    /// Aspect of the image: depth for depth formats, colour otherwise.
+    pub(crate) aspect: vk::ImageAspectFlags,
+    /// Layout the image is in after the last command recorded for it.
+    pub(crate) layout: vk::ImageLayout,
+}
+
+/// A framebuffer made from texture views, for offscreen passes such as shadow maps.
+pub(crate) struct FramebufferEntry {
+    pub(crate) framebuffer: vk::Framebuffer,
+    pub(crate) extent: (u32, u32),
+    /// Key `(offset, size)` of the texture of the first attachment.
+    pub(crate) target: (u64, u64),
+}
+
+/// True for formats that are depth (and possibly stencil) attachments.
+fn is_depth_format(format: Format) -> bool {
+    matches!(format, Format::Depth32Float | Format::Depth24UnormStencil8)
+}
+
+/// The image create info for a texture: sampled, and an attachment when it has a
+/// depth format.
+fn image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format(desc.format))
+        .extent(vk::Extent3D {
+            width: desc.width,
+            height: desc.height,
+            depth: 1,
+        })
+        .mip_levels(desc.mip_levels)
+        .array_layers(desc.array_layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(if is_depth_format(desc.format) {
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+        })
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
 }
 
 /// Native objects, keyed by the ids and allocation ranges that commands use.
@@ -69,6 +112,8 @@ pub(crate) struct Registry {
     pub(crate) buffers: HashMap<(u64, u64), vk::Buffer>,
     /// Keyed by allocation `(offset, size)`.
     pub(crate) images: HashMap<(u64, u64), ImageEntry>,
+    /// Keyed by the framebuffer's content id.
+    pub(crate) framebuffers: HashMap<u64, FramebufferEntry>,
     pub(crate) bind_groups: HashMap<u64, vk::DescriptorSet>,
     /// Descriptor set layouts created for pipelines and bind groups, destroyed with the device.
     pub(crate) set_layouts: Vec<vk::DescriptorSetLayout>,
@@ -99,15 +144,28 @@ impl GpuMemory for VulkanMemory {
         if !self.0.ranges.borrow().contains(allocation) {
             return Err(MemoryError::UnknownAllocation);
         }
+        let capacity = self.0.ranges.borrow().bounds().capacity;
+        requires!(
+            allocation
+                .offset()
+                .checked_add(allocation.size())
+                .is_some_and(|end| end <= capacity),
+            "mapped range must lie inside the memory block"
+        );
         // SAFETY: `mapped` points at a live mapping of `capacity` bytes, and the
         // allocation is live, so the range lies inside the mapping and is not
         // handed out twice through this allocator.
-        Ok(unsafe {
+        let region = unsafe {
             std::slice::from_raw_parts_mut(
                 self.0.mapped.add(allocation.offset() as usize),
                 allocation.size() as usize,
             )
-        })
+        };
+        ensures!(
+            region.len() as u64 == allocation.size(),
+            "mapped slice must cover exactly the allocation"
+        );
+        Ok(region)
     }
 
     fn bounds(&self) -> Bounds {
@@ -307,19 +365,19 @@ impl Device {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 64,
+                descriptor_count: 1024,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: 64,
+                descriptor_count: 1024,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: 64,
+                descriptor_count: 1024,
             },
         ];
         let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(128)
+            .max_sets(1024)
             .pool_sizes(&pool_sizes);
         // SAFETY: as above.
         let descriptor_pool = unsafe { device.create_descriptor_pool(&descriptor_pool_info, None) }
@@ -412,6 +470,15 @@ impl Device {
     /// # Errors
     /// Fails if the native call fails.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
+        // Ids are content hashes, so a registered id is the same description again.
+        if self
+            .registry
+            .borrow()
+            .render_passes
+            .contains_key(&pass.id())
+        {
+            return Ok(());
+        }
         let desc = pass.desc();
         let mut attachments = Vec::new();
         for color in &desc.color_attachments {
@@ -530,6 +597,23 @@ impl Device {
         Ok(())
     }
 
+    /// Bytes the driver needs for a texture described by `desc`, which can exceed
+    /// its texel count (depth images carry compression metadata). Pass the result to
+    /// `Texture::new_with_bytes` so the allocation is large enough to bind.
+    ///
+    /// # Errors
+    /// Fails if the probe image cannot be created.
+    pub fn texture_bytes(&self, desc: &TextureDesc) -> Result<u64, GpuError> {
+        // SAFETY: the info is complete.
+        let probe = unsafe { self.device.create_image(&image_info(desc), None) }
+            .map_err(native("vkCreateImage"))?;
+        // SAFETY: `probe` is valid and is destroyed below, unbound.
+        let size = unsafe { self.device.get_image_memory_requirements(probe) }.size;
+        // SAFETY: `probe` was created above and is not used again.
+        unsafe { self.device.destroy_image(probe, None) };
+        Ok(size)
+    }
+
     /// Registers a texture: creates the image in its allocation and a full view.
     ///
     /// # Errors
@@ -541,27 +625,17 @@ impl Device {
         if self.registry.borrow().images.contains_key(&key) {
             return Ok(());
         }
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk_format(desc.format))
-            .extent(vk::Extent3D {
-                width: desc.width,
-                height: desc.height,
-                depth: 1,
-            })
-            .mip_levels(desc.mip_levels)
-            .array_layers(desc.array_layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = image_info(&desc);
         // SAFETY: the info is complete.
         let image =
             unsafe { self.device.create_image(&info, None) }.map_err(native("vkCreateImage"))?;
         // SAFETY: `image` is valid.
         let req = unsafe { self.device.get_image_memory_requirements(image) };
-        self.check_binding(&req, allocation, TEXTURE_ALIGNMENT)?;
+        if let Err(err) = self.check_binding(&req, allocation, TEXTURE_ALIGNMENT) {
+            // SAFETY: `image` was created above and is not registered or bound.
+            unsafe { self.device.destroy_image(image, None) };
+            return Err(err);
+        }
         // SAFETY: the range was checked against the requirements and is exclusively owned.
         unsafe {
             self.device
@@ -569,6 +643,13 @@ impl Device {
         }
         .map_err(native("vkBindImageMemory"))?;
 
+        let aspect = match desc.format {
+            Format::Depth32Float => vk::ImageAspectFlags::DEPTH,
+            Format::Depth24UnormStencil8 => {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            }
+            _ => vk::ImageAspectFlags::COLOR,
+        };
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(if desc.array_layers > 1 {
@@ -578,7 +659,7 @@ impl Device {
             })
             .format(vk_format(desc.format))
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: aspect,
                 base_mip_level: 0,
                 level_count: desc.mip_levels,
                 base_array_layer: 0,
@@ -587,10 +668,139 @@ impl Device {
         // SAFETY: `image` is valid and bound.
         let view = unsafe { self.device.create_image_view(&view_info, None) }
             .map_err(native("vkCreateImageView"))?;
-        self.registry
-            .borrow_mut()
+        self.registry.borrow_mut().images.insert(
+            key,
+            ImageEntry {
+                image,
+                view,
+                desc,
+                aspect,
+                layout: vk::ImageLayout::UNDEFINED,
+            },
+        );
+        Ok(())
+    }
+
+    /// Registers a framebuffer made from views of registered textures. The render pass
+    /// must be registered too. Ids are content hashes, so a framebuffer that is already
+    /// registered is not created again.
+    ///
+    /// # Errors
+    /// Fails if a view's texture is not registered or a native call fails.
+    pub fn register_framebuffer(
+        &self,
+        framebuffer: &Framebuffer<'_, '_>,
+        pass: &RenderPass<'_>,
+    ) -> Result<(), GpuError> {
+        if self
+            .registry
+            .borrow()
+            .framebuffers
+            .contains_key(&framebuffer.id())
+        {
+            return Ok(());
+        }
+        let views = framebuffer.views();
+        if views.is_empty() {
+            return Err(GpuError::Binding("framebuffer has no views"));
+        }
+        let (rp, attachments, target) = {
+            let reg = self.registry.borrow();
+            let rp = reg
+                .render_passes
+                .get(&pass.id())
+                .ok_or(GpuError::NotRegistered {
+                    kind: "render pass",
+                })?
+                .render_pass;
+            let mut attachments = Vec::with_capacity(views.len());
+            let mut target = None;
+            for view in views {
+                let a = view.texture().allocation();
+                let key = (a.offset(), a.size());
+                let entry = reg
+                    .images
+                    .get(&key)
+                    .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+                attachments.push(entry.view);
+                target.get_or_insert(key);
+            }
+            (rp, attachments, target.unwrap_or((0, 0)))
+        };
+        let extent = framebuffer.extent();
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(rp)
+            .attachments(&attachments)
+            .width(extent.0)
+            .height(extent.1)
+            .layers(1);
+        // SAFETY: the render pass and views belong to this device and are alive.
+        let fb = unsafe { self.device.create_framebuffer(&info, None) }
+            .map_err(native("vkCreateFramebuffer"))?;
+        self.registry.borrow_mut().framebuffers.insert(
+            framebuffer.id(),
+            FramebufferEntry {
+                framebuffer: fb,
+                extent,
+                target,
+            },
+        );
+        Ok(())
+    }
+
+    /// Records a layout change for a registered texture and updates its tracked
+    /// layout. The barrier covers all commands before and after it, which is simple
+    /// and correct between passes.
+    ///
+    /// # Errors
+    /// Fails if the texture is not registered.
+    pub(crate) fn record_image_usage(
+        &self,
+        cb: vk::CommandBuffer,
+        key: (u64, u64),
+        usage: ImageUsage,
+    ) -> Result<(), GpuError> {
+        let mut reg = self.registry.borrow_mut();
+        let entry = reg
             .images
-            .insert(key, ImageEntry { image, view, desc });
+            .get_mut(&key)
+            .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+        let new_layout = match usage {
+            ImageUsage::DepthTarget => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            ImageUsage::ShaderRead => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        };
+        if entry.layout == new_layout {
+            return Ok(());
+        }
+        let all_memory = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(entry.layout)
+            .new_layout(new_layout)
+            .src_access_mask(all_memory)
+            .dst_access_mask(all_memory)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(entry.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: entry.aspect,
+                base_mip_level: 0,
+                level_count: entry.desc.mip_levels,
+                base_array_layer: 0,
+                layer_count: entry.desc.array_layers,
+            });
+        // SAFETY: `cb` is recording; the image and barrier belong to this device.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+        entry.layout = new_layout;
         Ok(())
     }
 
@@ -729,6 +939,14 @@ impl Device {
     /// # Errors
     /// Fails if the render pass is unknown or a native call fails.
     pub fn register_pipeline(&self, pipeline: &GraphicsPipeline<'_>) -> Result<(), GpuError> {
+        if self
+            .registry
+            .borrow()
+            .pipelines
+            .contains_key(&pipeline.id())
+        {
+            return Ok(());
+        }
         let desc = pipeline.desc();
         let (render_pass, color_count) = {
             let reg = self.registry.borrow();
@@ -937,9 +1155,10 @@ impl Device {
             .collect();
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: the bindings slice lives across the call.
+        // The caller owns the layout and records it in the registry, so it is
+        // destroyed exactly once, when the device drops.
         let set_layout = unsafe { self.device.create_descriptor_set_layout(&info, None) }
             .map_err(native("vkCreateDescriptorSetLayout"))?;
-        self.registry.borrow_mut().set_layouts.push(set_layout);
         Ok(set_layout)
     }
 
@@ -954,6 +1173,9 @@ impl Device {
         group: &BindGroup<'_>,
         layout: &BindGroupLayout,
     ) -> Result<(), GpuError> {
+        if self.registry.borrow().bind_groups.contains_key(&group.id()) {
+            return Ok(());
+        }
         let set_layout = self.create_set_layout(layout)?;
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
@@ -1128,6 +1350,10 @@ impl Drop for Device {
             for (_, p) in reg.pipelines.drain() {
                 self.device.destroy_pipeline(p.pipeline, None);
                 self.device.destroy_pipeline_layout(p.layout, None);
+            }
+            // Framebuffers reference image views, so they go first.
+            for (_, fb) in reg.framebuffers.drain() {
+                self.device.destroy_framebuffer(fb.framebuffer, None);
             }
             for (_, image) in reg.images.drain() {
                 self.device.destroy_image_view(image.view, None);

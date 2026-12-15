@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use ash::vk;
 use tpt_prism_command::{Command, CommandBuffer, IndexType};
+use tpt_prism_contracts::ensures;
 use tpt_prism_surface::{PresentMode, SurfaceError, SwapchainBackend, SwapchainDesc};
 
 use super::device::{native, Device};
@@ -21,8 +22,34 @@ pub struct VulkanSwapchain {
     framebuffers: HashMap<(u64, u32), vk::Framebuffer>,
     command_buffer: vk::CommandBuffer,
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
+    /// One semaphore per swapchain image. Presentation keeps the semaphore it waited
+    /// on until that image is acquired again, so a single shared semaphore can be
+    /// signalled while presentation still holds it.
+    render_finished: Vec<vk::Semaphore>,
     in_flight: vk::Fence,
+}
+
+/// Creates `count` binary semaphores for the per-image `render_finished` list.
+///
+/// # Errors
+/// Fails if a semaphore cannot be created. Any created so far are destroyed.
+fn create_render_finished(device: &Device, count: usize) -> Result<Vec<vk::Semaphore>, GpuError> {
+    let sem = vk::SemaphoreCreateInfo::default();
+    let mut out: Vec<vk::Semaphore> = Vec::with_capacity(count);
+    for _ in 0..count {
+        // SAFETY: the device is valid and the create info is complete.
+        match unsafe { device.device.create_semaphore(&sem, None) } {
+            Ok(s) => out.push(s),
+            Err(e) => {
+                for s in out {
+                    // SAFETY: each semaphore was created above and is not in use.
+                    unsafe { device.device.destroy_semaphore(s, None) };
+                }
+                return Err(native("vkCreateSemaphore")(e));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Depth format of the swapchain's depth buffer. Passes with a depth attachment must use it.
@@ -266,6 +293,7 @@ impl VulkanSwapchain {
         let sem = vk::SemaphoreCreateInfo::default();
         // Created signalled, so the first acquire does not wait forever.
         let fence = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        let render_finished = create_render_finished(&device, chain.views.len())?;
         // SAFETY: the device and pool are valid, and every info struct is complete.
         unsafe {
             let command_buffer = device
@@ -273,10 +301,6 @@ impl VulkanSwapchain {
                 .allocate_command_buffers(&alloc)
                 .map_err(native("vkAllocateCommandBuffers"))?[0];
             let image_available = device
-                .device
-                .create_semaphore(&sem, None)
-                .map_err(native("vkCreateSemaphore"))?;
-            let render_finished = device
                 .device
                 .create_semaphore(&sem, None)
                 .map_err(native("vkCreateSemaphore"))?;
@@ -397,10 +421,36 @@ impl VulkanSwapchain {
             match *command {
                 Command::BeginRenderPass {
                     render_pass,
-                    framebuffer: _,
+                    framebuffer,
                 } => {
-                    let fb = self.framebuffer(render_pass, index)?;
-                    let (rp, clear, has_depth, clear_depth) = {
+                    // An offscreen framebuffer (registered from views) wins; otherwise
+                    // the pass targets the swapchain image for this frame.
+                    let offscreen = d
+                        .registry
+                        .borrow()
+                        .framebuffers
+                        .get(&framebuffer)
+                        .map(|f| (f.framebuffer, f.extent, f.target));
+                    let (fb, extent) = match offscreen {
+                        Some((fb, (w, h), target)) => {
+                            // The pass leaves its depth target in DEPTH_STENCIL_ATTACHMENT.
+                            d.registry
+                                .borrow_mut()
+                                .images
+                                .get_mut(&target)
+                                .ok_or(SurfaceError::Backend("offscreen target not registered"))?
+                                .layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                            (
+                                fb,
+                                vk::Extent2D {
+                                    width: w,
+                                    height: h,
+                                },
+                            )
+                        }
+                        None => (self.framebuffer(render_pass, index)?, self.chain.extent),
+                    };
+                    let (rp, clear, color_count, has_depth, clear_depth) = {
                         let reg = d.registry.borrow();
                         let entry = reg
                             .render_passes
@@ -409,14 +459,18 @@ impl VulkanSwapchain {
                         (
                             entry.render_pass,
                             entry.clear,
+                            entry.color_count,
                             entry.depth_format.is_some(),
                             entry.clear_depth,
                         )
                     };
                     // One clear value per attachment: colour first, then depth.
-                    let mut clear_values = vec![vk::ClearValue {
-                        color: vk::ClearColorValue { float32: clear },
-                    }];
+                    let mut clear_values = Vec::with_capacity(2);
+                    if color_count > 0 {
+                        clear_values.push(vk::ClearValue {
+                            color: vk::ClearColorValue { float32: clear },
+                        });
+                    }
                     if has_depth {
                         clear_values.push(vk::ClearValue {
                             depth_stencil: vk::ClearDepthStencilValue {
@@ -430,7 +484,7 @@ impl VulkanSwapchain {
                         .framebuffer(fb)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: self.chain.extent,
+                            extent,
                         })
                         .clear_values(&clear_values);
                     // SAFETY: `cb` is recording and `info` is complete.
@@ -440,6 +494,12 @@ impl VulkanSwapchain {
                     };
                 }
                 Command::EndRenderPass => unsafe { d.device.cmd_end_render_pass(cb) },
+                Command::TransitionTexture { allocation, usage } => {
+                    d.record_image_usage(cb, (allocation.offset(), allocation.size()), usage)
+                        .map_err(|_| {
+                            SurfaceError::Backend("transition of an unregistered texture")
+                        })?;
+                }
                 Command::BeginComputePass | Command::EndComputePass => {
                     return Err(SurfaceError::Backend("compute passes are not implemented"));
                 }
@@ -544,6 +604,10 @@ impl SwapchainBackend for VulkanSwapchain {
                 .map_err(backend_error(
                     "vkAcquireNextImageKHR (recreate the swapchain on out-of-date)",
                 ))?;
+            ensures!(
+                index < self.image_count(),
+                "acquired image index must be inside the swapchain"
+            );
             Ok(index)
         }
     }
@@ -557,7 +621,7 @@ impl SwapchainBackend for VulkanSwapchain {
         let wait = [self.image_available];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let cbs = [self.command_buffer];
-        let signal = [self.render_finished];
+        let signal = [self.render_finished[index as usize]];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait)
             .wait_dst_stage_mask(&stages)
@@ -573,7 +637,7 @@ impl SwapchainBackend for VulkanSwapchain {
 
     fn present(&mut self, index: u32) -> Result<(), SurfaceError> {
         let d = self.device.clone();
-        let wait = [self.render_finished];
+        let wait = [self.render_finished[index as usize]];
         let swapchains = [self.chain.swapchain];
         let indices = [index];
         let info = vk::PresentInfoKHR::default()
@@ -594,6 +658,13 @@ impl SwapchainBackend for VulkanSwapchain {
         let old = self.chain.swapchain;
         self.chain = build_chain(&d, *desc, old)
             .map_err(|_| SurfaceError::Backend("swapchain recreation failed"))?;
+        // The device is idle, so the old per-image semaphores are free to destroy.
+        // SAFETY: each semaphore belongs to this device and nothing uses it now.
+        for s in self.render_finished.drain(..) {
+            unsafe { d.device.destroy_semaphore(s, None) };
+        }
+        self.render_finished = create_render_finished(&d, self.chain.views.len())
+            .map_err(|_| SurfaceError::Backend("swapchain semaphore recreation failed"))?;
         Ok(())
     }
 }
@@ -611,9 +682,9 @@ impl Drop for VulkanSwapchain {
             self.device
                 .device
                 .destroy_semaphore(self.image_available, None);
-            self.device
-                .device
-                .destroy_semaphore(self.render_finished, None);
+            for s in self.render_finished.drain(..) {
+                self.device.device.destroy_semaphore(s, None);
+            }
             self.device.device.destroy_fence(self.in_flight, None);
             self.device
                 .device
