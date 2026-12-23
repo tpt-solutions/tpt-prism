@@ -16,6 +16,9 @@ is at [CHANGELOG.md](https://github.com/tpt-solutions/tpt-prism/blob/master/CHAN
 - `UniformBuffer` (256-byte aligned) and column-major `Mat4` with right-handed perspective (depth in [0, 1]), `translation`, `rotation_x` and `rotation_y`.
 - `Format` with `Depth32Float` and `Depth24UnormStencil8`.
 
+- `Texture::new_with_bytes`, which allocates at least a backend-supplied byte size.
+
 ### Changed
 
 - Texture allocations are rounded to the texture granularity; uniform sizes to 256 bytes.
+- Texture allocations are never smaller than the texel count, even when a backend asks for less.

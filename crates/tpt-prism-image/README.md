@@ -14,7 +14,8 @@ Textures, image views, samplers, uniform buffers and the interim GPU memory allo
   into it. `upload` checks bounds and alignment with contracts.
 - **`Texture`** and **`ImageView`**: textures with mip chains and array layers. A view is
   created over a validated `SubresourceRange`, so an out-of-range mip or layer is rejected
-  when the view is made, not later.
+  when the view is made, not later. `Texture::new_with_bytes` takes a minimum allocation
+  size, for when the backend's driver needs more than the texel count.
 - **`Sampler`**: linear filtering with clamp-to-edge addressing.
 - **`UniformBuffer`** and **`Mat4`**: 256-byte aligned uniform storage, and a column-major
   matrix with right-handed perspective (depth in `[0, 1]`) and rotation helpers.
