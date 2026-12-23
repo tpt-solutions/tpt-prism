@@ -18,6 +18,10 @@ Render passes, framebuffers, graphics pipelines and bind groups for
   `MAX_BIND_GROUPS` bounds the number of sets.
 - **Depth attachments**: a pass may have one depth attachment. Depth state on a pipeline
   requires that attachment, and stencil state requires a stencil-capable format.
+- **Content ids**: render passes, framebuffers, pipelines and bind groups get ids that are
+  hashes of their descriptions. An identical description gives the same id, so a frame that
+  rebuilds them reuses the objects the backend already holds. `Framebuffer::views` returns the
+  views bound to a framebuffer.
 
 Dynamic rendering is not provided (spec 4).
 
@@ -48,7 +52,8 @@ with_render_pass(pass, |rp| {
 ## Status
 
 Pass, framebuffer and pipeline descriptions are complete for v0.1. Backends consume them in
-`tpt-prism-gpu`, where Vulkan and DX12 render triangles and textured cubes on Windows.
+`tpt-prism-gpu`, where Vulkan and DX12 render triangles, textured cubes and, through
+`tpt-nova`, lit cubes with a shadow map and sprites on Windows.
 
 
 ## Licence

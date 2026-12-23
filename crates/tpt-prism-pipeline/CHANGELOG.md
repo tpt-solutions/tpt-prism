@@ -13,7 +13,10 @@ is at [CHANGELOG.md](https://github.com/tpt-solutions/tpt-prism/blob/master/CHAN
 - `GraphicsPipeline` with vertex input, rasterisation, depth and stencil state, SourceOver blending, viewport and scissor.
 - `bindings` module: `BindGroupLayout` and `BindGroup`, checked at construction.
 - `RenderPassDesc::clear_depth` for the depth clear value.
+- Content-hash ids (FNV-1a) for render passes, framebuffers and graphics pipelines. Equal descriptions give equal ids.
+- `Framebuffer::views` returns the views bound to a framebuffer.
 
 ### Changed
 
 - Depth state on a pipeline requires a depth attachment in the pass.
+- Bind group ids are content hashes of the layout and resources, replacing a global counter.
