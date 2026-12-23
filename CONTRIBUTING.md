@@ -57,11 +57,11 @@ committed and embedded with `include_bytes!`.
 
 | Target | Tool | Command (example) |
 | --- | --- | --- |
-| Vulkan (SPIR-V) | `glslangValidator` | `glslangValidator -V shaders/tri.vert -o shaders/compiled/tri.vert.spv` |
-| DX12 (DXIL) | `dxc` | `dxc -T vs_6_0 -E main shaders/tri.hlsl -Fo shaders/compiled/tri.vs.dxil` |
-| Metal (MSL) | Metal compiler (`xcrun metal`, `xcrun metallib`) | `xcrun metal -c shaders/tri.metal -o shaders/compiled/tri.air` |
+| Vulkan (SPIR-V) | `glslangValidator` | `glslangValidator -V shaders/tri.vert -o crates/tpt-prism-gpu/shaders/compiled/tri.vert.spv` |
+| DX12 (DXIL) | `dxc` | `dxc -T vs_6_0 -E main shaders/tri.hlsl -Fo crates/tpt-prism-gpu/shaders/compiled/tri.vs.dxil` |
+| Metal (MSL) | Metal compiler (`xcrun metal`, `xcrun metallib`) | `xcrun metal -c shaders/tri.metal -o crates/tpt-prism-gpu/shaders/compiled/tri.air` |
 
-Compile on a developer machine, check the output into `shaders/compiled/`, and
+Compile on a developer machine, check the output into `crates/tpt-prism-gpu/shaders/compiled/`, and
 embed it:
 
 ```rust
