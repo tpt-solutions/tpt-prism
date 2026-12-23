@@ -10,6 +10,11 @@ is legal right now, so an illegal call does not compile:
   `bind_group`, `draw` and `draw_indexed` exist only here.
 - `InComputePass`: a stub. Compute is out of scope for v0.1.
 
+Between render passes, `transition_texture(&texture, ImageUsage)` moves a texture to the
+state the next use needs. A pass that writes a depth target must be followed by a transition
+to `ImageUsage::ShaderRead` before a later pass samples it. `CommandBuffer::extend` joins
+several passes into one submission.
+
 Recorded commands refer to resources by the ids the backend assigned. A backend executes the
 buffer in `tpt-prism-gpu`.
 
