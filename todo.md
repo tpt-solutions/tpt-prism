@@ -11,7 +11,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - **Layout:** Cargo workspace with five crates (`tpt-prism-surface`, `-pipeline`, `-command`, `-image`, `-contracts`) and an umbrella `tpt-prism` crate.
 - **Platforms:** Windows, Linux (X11 and Wayland) and macOS. Prism accepts raw window handles and never creates windows itself.
 - **Memory:** prism ships a `GpuMemory` trait. Each backend implements it over its own device memory (`tpt-prism-gpu`: `VulkanMemory`, `Dx12Memory`). `HostArena` is the host-side allocator for tests and uploads. `tpt-matrix` exists with Vulkan, DX12 and Metal backends, but it does not implement `GpuMemory` yet. That is deferred until compute and graphics share one device (see the tpt-nova milestone and the tpt-matrix item in Phase 5).
-- **Verification:** Kani, run in CI as dev tooling.
+- **Verification:** Kani harnesses are kept, but CI no longer runs them, because the job took too long. This departs from spec 2.4.3, which requires a bounded model checker in CI. A replacement decision is open.
 - **Publish order (decided):** `tpt-prism-contracts`, `tpt-prism-image`, `tpt-prism-surface`, `tpt-prism-pipeline`, `tpt-prism-command`, then `tpt-prism`. This follows the dependency graph. Nothing has been published.
 - **Vulkan FFI (decided 2026-12-15):** `ash` 0.38 is the Vulkan binding. It is generated upstream from `vk.xml`, MIT OR Apache-2.0, and has no build script of its own. No local bindgen output is committed.
 - **Metal FFI (decided 2026-12-15):** `objc2-metal` and `objc2-quartz-core` (MIT OR Apache-2.0 OR Zlib), macOS targets only. Chosen over local bindgen, which needs Xcode headers and so cannot run on Windows. The `objc2` build script is allowlisted: it only emits `cfg` flags.
@@ -33,7 +33,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 - [x] Add a CI check that fails if `bindgen` or `naga` appears in the dependency tree — `scripts/check-policy.sh`
 - [x] Pin the Rust toolchain (`rust-toolchain.toml`)
 - [x] Set up CI: `cargo build`, `cargo test`, `cargo clippy`, `cargo fmt --check`, `cargo deny check` on Windows, Linux and macOS (`.github/workflows/ci.yml` written; not yet run on GitHub runners)
-- [x] Install and configure Kani; add a CI job that runs proof harnesses (configured in CI; Kani does not run on Windows, so it has not been run locally)
+- [x] Install and configure Kani; add a CI job that runs proof harnesses (the CI job was later removed as too slow; see Decisions. Kani does not run on Windows, so it has not been run locally)
 - [x] Document the local bindgen workflow: generate FFI on a dev machine, commit the output `.rs` files, delete any `build.rs` (`CONTRIBUTING.md`)
 - [x] Document the offline shader workflow: `glslangValidator` (SPIR-V), `dxc` (DXIL), MSL compiler (Metal) (`CONTRIBUTING.md`)
 - [x] Write `README.md`: purpose, non-goals, licence, and the v1.0 scope list from spec section 4
@@ -102,7 +102,7 @@ Source: `spec.txt` (v2, Formal Contracts). Copyright TPT Solutions.
 
 **Verification (spec 2.4.3)**
 - [x] Write Kani harnesses for command buffer submission state (`verification::draw_records_exact_arguments_and_closes_pass` passes under `cargo kani -p tpt-prism-command` in WSL Ubuntu 24.04)
-- [x] Add the Kani harness job to CI
+- [ ] Add the Kani harness job to CI. Removed because the job took too long. Open: spec 2.4.3 still requires a bounded model checker in CI, so a replacement or a faster setup is needed
 
 **Milestone**
 - [ ] Render a static, untextured, coloured triangle to the screen on all three backends (Vulkan and DX12 on Windows verified; Metal pending)

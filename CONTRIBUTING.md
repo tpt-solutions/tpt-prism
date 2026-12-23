@@ -89,9 +89,7 @@ runs `bindgen`.
 
 ## Verification
 
-- Proof harnesses use `#[cfg(kani)]` and `#[kani::proof]`. They run in CI on Linux.
-  Kani does not run on Windows, so run them with `cargo kani -p <crate>` from a
-  Linux machine.
+- Proof harnesses use `#[cfg(kani)]` and `#[kani::proof]`. CI no longer runs them, because the job took too long. Run them with `cargo kani -p <crate>` on Linux or WSL, not on Windows.
 - Compile-fail tests show that invalid type-state usage does not compile. Use
   doctests marked `compile_fail`.
 

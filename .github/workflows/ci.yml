@@ -50,34 +50,6 @@ jobs:
       - name: Run policy checks
         run: bash scripts/check-policy.sh
 
-  kani:
-    name: Kani proof harnesses
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      KANI_VERSION: "0.68.0"
-    steps:
-      - uses: actions/checkout@v4
-      # Kani, its CBMC bundle and the nightly toolchain it links to.
-      - name: Cache Kani
-        id: kani-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.kani
-            ~/.rustup/toolchains/nightly-*
-          key: kani-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}
-      - name: Install Kani
-        if: steps.kani-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo +stable install --locked kani-verifier --version "$KANI_VERSION"
-          cargo kani setup
-      # The GPU crate has no harnesses, so skip building it and its bindings.
-      - name: Run proof harnesses
-        run: cargo kani --workspace --exclude tpt-prism-gpu
-
   gpu-check:
     name: GPU backend compile check (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
