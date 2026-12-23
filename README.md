@@ -41,8 +41,10 @@ Each crate has its own README and CHANGELOG.
 ## Status
 
 The backend-agnostic layers are implemented and tested. Vulkan and DX12 run on
-Windows: clear, triangle, textured quad and depth-tested cube. Linux and macOS
-are checked by CI. The Metal backend compiles for macOS but has not been run.
+Windows: clear, triangle, textured quad, depth-tested cube, and, through
+`tpt-nova`, a lit cube with a shadow map and sprites. Linux code is
+compile-checked only. The Metal backend compiles for macOS but has not been run.
+The CI workflow is written but has not yet run on GitHub runners.
 See [todo.md](todo.md) for the full plan and what remains.
 
 ## v1.0 scope

@@ -7,6 +7,11 @@ All notable changes to tpt-prism are recorded here. The format follows
 
 ### Added
 
+- Offscreen depth targets on Vulkan and DX12: a render pass can write a depth texture that a later pass samples. `CommandEncoder::transition_texture` with `ImageUsage` moves a texture between the depth-target and shader-read states, and `CommandBuffer::extend` joins several passes into one submission.
+- Shadow map path: a depth-only pass (`shadow` shader) into a 1024 x 1024 `Depth32Float` target, then a shader read in the lit cube shader. Verified on DX12 and Vulkan (0 validation errors) through `tpt-nova`.
+- Embedded shaders for the lit cube (`lit_cube`, directional light), the shadow pass (`shadow`) and sprites (`sprite`, alpha-blended), SPIR-V and DXIL.
+- Content-hash ids for render passes, framebuffers, graphics pipelines and bind groups (FNV-1a over the description). An identical description gives the same id, so a renderer can rebuild these each frame. `Framebuffer::views` returns the views bound to a framebuffer.
+- `Texture::new_with_bytes` takes a minimum allocation size from the backend. Vulkan asks the driver for the size (`Device::texture_bytes`), since a 4 MB depth image needed 4.7 MB.
 - `raw-window-handle` 0.6 integration in `tpt-prism-surface`: `Surface::from_window` accepts any window that
   provides raw handles, and `WindowHandle::from_raw` converts them. Missing `HINSTANCE` and mismatched kinds are rejected.
 - Depth in swapchain render passes on Vulkan and DX12: the swapchain owns a `Depth32Float` buffer that is recreated on resize. `RenderPassDesc::clear_depth` sets the depth clear value. DX12 pipelines take depth test, write and compare state. Verified on Windows by the cube examples.
@@ -33,7 +38,7 @@ All notable changes to tpt-prism are recorded here. The format follows
 - `deny.toml` policy and `scripts/check-policy.sh`, which rejects `build.rs`,
   `bindgen` and `naga`, and Apache-only dependencies.
 - CI workflow: build, test, clippy, fmt, and cargo-deny on Windows, Linux and macOS,
-  plus the policy checks and a Kani proof job.
+  plus the policy checks. The workflow has not yet run on GitHub runners.
 - Pinned Rust toolchain (`rust-toolchain.toml`, 1.97.1).
 - `requires!` and `ensures!` contract macros; sealed type-state markers.
 - Swapchain lifecycle `Acquired -> Rendered -> Presented` over a backend trait,
@@ -52,8 +57,21 @@ All notable changes to tpt-prism are recorded here. The format follows
   the `bind_group` command.
 - `UniformBuffer` and column-major `Mat4` with a `[0, 1]` depth perspective.
 
-### Not yet implemented
+### Changed
 
-- Vulkan, Metal and DX12 platform backends and FFI bindings.
-- Device and queue bootstrap.
-- Shader compilation output and `include_bytes!` embedding.
+- Bind group ids are content hashes. They used to come from a global counter, so an identical group rebuilt each frame got a new id.
+- The CI Kani proof job is removed because it took too long. Spec 2.4.3 still requires a bounded model checker in CI, so a replacement is an open decision (see `todo.md`). The Kani harnesses remain and run locally under `cargo kani`.
+- Texture allocations are never smaller than the texel count, and are sized by the backend when the driver needs more.
+
+### Fixed
+
+- Vulkan: the render-finished semaphore is one per swapchain image.
+- Vulkan: descriptor set layouts are registered once. A double destroy at teardown caused a crash (`C0000374`).
+
+### Known gaps
+
+- Metal pipelines and draws are not implemented, and the Metal triangle needs offline `.metallib` shaders.
+- DX12 does not support stencil state, compute or mip-chain uploads.
+- Linux Vulkan is compile-checked only and has not been run.
+- `tpt-matrix` does not implement `GpuMemory` yet. This is deferred until compute and graphics share one device.
+- No release has been published. Publishing is excluded by request.
