@@ -24,7 +24,8 @@ use tpt_prism_image::{Format, Texture, TextureDesc, TEXTURE_ALIGNMENT};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
     AttachmentDesc, BlendState, CompareOp, CullMode, Framebuffer, FrontFace, GraphicsPipeline,
-    ColorWriteMask, LoadOp, RenderPass, RenderPassDesc, StencilOp, StoreOp, VertexFormat,
+    ColorWriteMask, LoadOp, RenderPass, RenderPassDesc, StencilFaceState, StencilOp, StoreOp,
+    VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
 
@@ -321,6 +322,8 @@ fn vk_stencil_op(op: StencilOp) -> vk::StencilOp {
         StencilOp::Replace => vk::StencilOp::REPLACE,
         StencilOp::IncrementClamp => vk::StencilOp::INCREMENT_AND_CLAMP,
         StencilOp::DecrementClamp => vk::StencilOp::DECREMENT_AND_CLAMP,
+        StencilOp::IncrementWrap => vk::StencilOp::INCREMENT_AND_WRAP,
+        StencilOp::DecrementWrap => vk::StencilOp::DECREMENT_AND_WRAP,
         StencilOp::Invert => vk::StencilOp::INVERT,
     }
 }
@@ -1396,24 +1399,33 @@ impl Device {
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
 
         let depth_stencil = desc.depth_stencil.map(|ds| {
-            let face = ds.stencil.map(|s| vk::StencilOpState {
-                fail_op: vk_stencil_op(s.fail_op),
-                pass_op: vk_stencil_op(s.pass_op),
-                depth_fail_op: vk_stencil_op(s.depth_fail_op),
-                compare_op: vk_compare(s.compare),
-                compare_mask: 0xff,
-                write_mask: 0xff,
-                reference: 0,
-            });
             let mut info = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(ds.depth_test)
                 .depth_write_enable(ds.depth_write)
                 .depth_compare_op(vk_compare(ds.depth_compare));
-            if let Some(face) = face {
-                info = info.stencil_test_enable(true).front(face).back(face);
+            if let Some(stencil) = ds.stencil {
+                let face = |f: StencilFaceState| vk::StencilOpState {
+                    fail_op: vk_stencil_op(f.fail_op),
+                    pass_op: vk_stencil_op(f.pass_op),
+                    depth_fail_op: vk_stencil_op(f.depth_fail_op),
+                    compare_op: vk_compare(f.compare),
+                    compare_mask: u32::from(stencil.read_mask),
+                    write_mask: u32::from(stencil.write_mask),
+                    // The reference is dynamic: see `STENCIL_REFERENCE` below.
+                    reference: 0,
+                };
+                info = info
+                    .stencil_test_enable(true)
+                    .front(face(stencil.front))
+                    .back(face(stencil.back));
             }
             info
         });
+        // Stencil tests take their reference value from the command buffer.
+        let stencil_dynamic = [vk::DynamicState::STENCIL_REFERENCE];
+        let dynamic_info =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&stencil_dynamic);
+        let has_stencil = desc.depth_stencil.is_some_and(|ds| ds.stencil.is_some());
 
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -1428,6 +1440,9 @@ impl Device {
             .subpass(0);
         if let Some(ds) = &depth_stencil {
             info = info.depth_stencil_state(ds);
+        }
+        if has_stencil {
+            info = info.dynamic_state(&dynamic_info);
         }
 
         // SAFETY: every struct referenced by `info` lives until the call returns.
@@ -1633,8 +1648,8 @@ fn attachment_description(
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(load)
         .store_op(store)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .stencil_load_op(if depth { load } else { vk::AttachmentLoadOp::DONT_CARE })
+        .stencil_store_op(if depth { store } else { vk::AttachmentStoreOp::DONT_CARE })
         .initial_layout(if attachment.load_op == LoadOp::Load {
             final_layout
         } else {

@@ -588,6 +588,10 @@ pub(crate) fn record_commands(
                     )
                 };
             }
+            Command::SetStencilReference { value } => unsafe {
+                d.device
+                    .cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, value)
+            },
             Command::Draw {
                 vertices,
                 instances,

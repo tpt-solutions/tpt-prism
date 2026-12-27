@@ -554,6 +554,10 @@ pub enum StencilOp {
     IncrementClamp,
     /// Decrement, clamping at zero.
     DecrementClamp,
+    /// Increment, wrapping from the maximum to zero.
+    IncrementWrap,
+    /// Decrement, wrapping from zero to the maximum.
+    DecrementWrap,
     /// Bitwise invert.
     Invert,
 }
@@ -581,8 +585,34 @@ pub struct DepthStencilState {
     pub depth_write: bool,
     /// Depth comparison, used when `depth_test` is set.
     pub depth_compare: CompareOp,
-    /// Stencil test and update, if stencil is enabled.
-    pub stencil: Option<StencilFaceState>,
+    /// Two-sided stencil state, if stencil is enabled.
+    pub stencil: Option<StencilState>,
+}
+
+/// Two-sided stencil state. Each face has its own test and update, and the masks apply to
+/// both. The reference value is not part of the pipeline: set it per draw with
+/// `CommandEncoder::set_stencil_reference`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilState {
+    /// Test and update for front-facing triangles.
+    pub front: StencilFaceState,
+    /// Test and update for back-facing triangles.
+    pub back: StencilFaceState,
+    /// Bits of the stored value that the test reads.
+    pub read_mask: u8,
+    /// Bits of the stored value that an update may change.
+    pub write_mask: u8,
+}
+
+impl Default for StencilState {
+    fn default() -> Self {
+        StencilState {
+            front: StencilFaceState::default(),
+            back: StencilFaceState::default(),
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }
+    }
 }
 
 /// Colour blending.
@@ -982,7 +1012,11 @@ mod depth_and_binding_tests {
         .unwrap();
 
         let with_stencil = DepthStencilState {
-            stencil: Some(stencil_face()),
+            stencil: Some(StencilState {
+                front: stencil_face(),
+                back: stencil_face(),
+                ..Default::default()
+            }),
             ..ds
         };
         with_render_pass(depth_pass(Format::Depth32Float), |rp| {

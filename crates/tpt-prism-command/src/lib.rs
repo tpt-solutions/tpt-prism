@@ -56,6 +56,11 @@ pub enum Command {
     BeginComputePass,
     /// Ends the current compute pass (stub for v1.0).
     EndComputePass,
+    /// Sets the stencil reference value for the draws that follow.
+    SetStencilReference {
+        /// The reference value that stencil tests compare against.
+        value: u32,
+    },
     /// Binds a graphics pipeline.
     BindPipeline {
         /// Pipeline id.
@@ -232,6 +237,12 @@ impl<'b> CommandEncoder<'b, InRenderPass> {
     }
 
     /// Records a non-indexed draw.
+    /// Sets the stencil reference value for the draws that follow. A pipeline with stencil
+    /// state needs a reference value before its first draw.
+    pub fn set_stencil_reference(&mut self, value: u32) {
+        self.record(Command::SetStencilReference { value });
+    }
+
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         self.record(Command::Draw {
             vertices,

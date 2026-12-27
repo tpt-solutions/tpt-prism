@@ -470,6 +470,9 @@ impl Dx12Swapchain {
                         }
                     }
                 }
+                Command::SetStencilReference { .. } => {
+                    return Err(GpuError::Unsupported("stencil reference on DX12"));
+                }
                 Command::Draw {
                     vertices,
                     instances,
