@@ -1020,18 +1020,31 @@ impl Dx12Device {
             .map(|b| (b.binding, b.stride))
             .collect();
 
+        // The write mask bits are the D3D12 write-enable values: red 1, green 2, blue 4, alpha 8.
         let mut rt_blend = D3D12_RENDER_TARGET_BLEND_DESC {
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            RenderTargetWriteMask: desc.color_blend.write_mask.bits,
             ..Default::default()
         };
-        if desc.color_blend.blend == BlendState::SourceOver {
-            rt_blend.BlendEnable = true.into();
-            rt_blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            rt_blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-            rt_blend.BlendOp = D3D12_BLEND_OP_ADD;
-            rt_blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt_blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-            rt_blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        match desc.color_blend.blend {
+            BlendState::Disabled => {}
+            BlendState::SourceOver => {
+                rt_blend.BlendEnable = true.into();
+                rt_blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                rt_blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt_blend.BlendOp = D3D12_BLEND_OP_ADD;
+                rt_blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+                rt_blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                rt_blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            }
+            BlendState::Premultiplied => {
+                rt_blend.BlendEnable = true.into();
+                rt_blend.SrcBlend = D3D12_BLEND_ONE;
+                rt_blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt_blend.BlendOp = D3D12_BLEND_OP_ADD;
+                rt_blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+                rt_blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                rt_blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            }
         }
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = rt_blend;

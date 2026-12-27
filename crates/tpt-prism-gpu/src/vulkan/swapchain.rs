@@ -415,161 +415,189 @@ impl VulkanSwapchain {
                 .begin_command_buffer(cb, &begin)
                 .map_err(backend_error("vkBeginCommandBuffer"))?;
         }
-
-        let mut pipeline_layout = vk::PipelineLayout::null();
-        for command in commands.commands() {
-            match *command {
-                Command::BeginRenderPass {
-                    render_pass,
-                    framebuffer,
-                } => {
-                    // An offscreen framebuffer (registered from views) wins; otherwise
-                    // the pass targets the swapchain image for this frame.
-                    let offscreen = d
-                        .registry
-                        .borrow()
-                        .framebuffers
-                        .get(&framebuffer)
-                        .map(|f| (f.framebuffer, f.extent, f.target));
-                    let (fb, extent) = match offscreen {
-                        Some((fb, (w, h), target)) => {
-                            // The pass leaves its depth target in DEPTH_STENCIL_ATTACHMENT.
-                            d.registry
-                                .borrow_mut()
-                                .images
-                                .get_mut(&target)
-                                .ok_or(SurfaceError::Backend("offscreen target not registered"))?
-                                .layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                            (
-                                fb,
-                                vk::Extent2D {
-                                    width: w,
-                                    height: h,
-                                },
-                            )
-                        }
-                        None => (self.framebuffer(render_pass, index)?, self.chain.extent),
-                    };
-                    let (rp, clear, color_count, has_depth, clear_depth) = {
-                        let reg = d.registry.borrow();
-                        let entry = reg
-                            .render_passes
-                            .get(&render_pass)
-                            .ok_or(SurfaceError::Backend("render pass not registered"))?;
-                        (
-                            entry.render_pass,
-                            entry.clear,
-                            entry.color_count,
-                            entry.depth_format.is_some(),
-                            entry.clear_depth,
-                        )
-                    };
-                    // One clear value per attachment: colour first, then depth.
-                    let mut clear_values = Vec::with_capacity(2);
-                    if color_count > 0 {
-                        clear_values.push(vk::ClearValue {
-                            color: vk::ClearColorValue { float32: clear },
-                        });
-                    }
-                    if has_depth {
-                        clear_values.push(vk::ClearValue {
-                            depth_stencil: vk::ClearDepthStencilValue {
-                                depth: clear_depth,
-                                stencil: 0,
-                            },
-                        });
-                    }
-                    let info = vk::RenderPassBeginInfo::default()
-                        .render_pass(rp)
-                        .framebuffer(fb)
-                        .render_area(vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent,
-                        })
-                        .clear_values(&clear_values);
-                    // SAFETY: `cb` is recording and `info` is complete.
-                    unsafe {
-                        d.device
-                            .cmd_begin_render_pass(cb, &info, vk::SubpassContents::INLINE)
-                    };
-                }
-                Command::EndRenderPass => unsafe { d.device.cmd_end_render_pass(cb) },
-                Command::TransitionTexture { allocation, usage } => {
-                    d.record_image_usage(cb, (allocation.offset(), allocation.size()), usage)
-                        .map_err(|_| {
-                            SurfaceError::Backend("transition of an unregistered texture")
-                        })?;
-                }
-                Command::BeginComputePass | Command::EndComputePass => {
-                    return Err(SurfaceError::Backend("compute passes are not implemented"));
-                }
-                Command::BindPipeline { pipeline } => {
-                    let (native_pipeline, layout) = {
-                        let reg = d.registry.borrow();
-                        let entry = reg
-                            .pipelines
-                            .get(&pipeline)
-                            .ok_or(SurfaceError::Backend("pipeline not registered"))?;
-                        (entry.pipeline, entry.layout)
-                    };
-                    pipeline_layout = layout;
-                    // SAFETY: recording; the pipeline belongs to this device.
-                    unsafe {
-                        d.device.cmd_bind_pipeline(
-                            cb,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            native_pipeline,
-                        )
-                    };
-                }
-                Command::BindVertexBuffer { slot, allocation } => {
-                    let buffer = buffer_for(&d, (allocation.offset(), allocation.size()))?;
-                    // SAFETY: recording; the buffer is registered and alive.
-                    unsafe { d.device.cmd_bind_vertex_buffers(cb, slot, &[buffer], &[0]) };
-                }
-                Command::BindIndexBuffer {
-                    allocation,
-                    index_type,
-                } => {
-                    let buffer = buffer_for(&d, (allocation.offset(), allocation.size()))?;
-                    let ty = match index_type {
-                        IndexType::U16 => vk::IndexType::UINT16,
-                        IndexType::U32 => vk::IndexType::UINT32,
-                    };
-                    // SAFETY: as above.
-                    unsafe { d.device.cmd_bind_index_buffer(cb, buffer, 0, ty) };
-                }
-                Command::BindGroup { set, group } => {
-                    let descriptor = {
-                        let reg = d.registry.borrow();
-                        *reg.bind_groups
-                            .get(&group)
-                            .ok_or(SurfaceError::Backend("bind group not registered"))?
-                    };
-                    // SAFETY: recording; the layout comes from the bound pipeline.
-                    unsafe {
-                        d.device.cmd_bind_descriptor_sets(
-                            cb,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipeline_layout,
-                            set,
-                            &[descriptor],
-                            &[],
-                        )
-                    };
-                }
-                Command::Draw {
-                    vertices,
-                    instances,
-                } => unsafe { d.device.cmd_draw(cb, vertices, instances, 0, 0) },
-                Command::DrawIndexed { indices, instances } => unsafe {
-                    d.device.cmd_draw_indexed(cb, indices, instances, 0, 0, 0)
-                },
-            }
-        }
+        let extent = self.chain.extent;
+        record_commands(&d, cb, commands, |render_pass| {
+            Ok((self.framebuffer(render_pass, index)?, extent))
+        })?;
         // SAFETY: recording was begun above.
         unsafe { d.device.end_command_buffer(cb) }.map_err(backend_error("vkEndCommandBuffer"))
     }
+}
+
+/// Records `commands` into `cb`, which must be recording. A pass whose framebuffer is not
+/// registered draws to the swapchain image: `swapchain_pass` gives that image's framebuffer
+/// and extent for the pass's render pass id.
+pub(crate) fn record_commands(
+    d: &Device,
+    cb: vk::CommandBuffer,
+    commands: &CommandBuffer,
+    mut swapchain_pass: impl FnMut(u64) -> Result<(vk::Framebuffer, vk::Extent2D), SurfaceError>,
+) -> Result<(), SurfaceError> {
+    let mut pipeline_layout = vk::PipelineLayout::null();
+    for command in commands.commands() {
+        match *command {
+            Command::BeginRenderPass {
+                render_pass,
+                framebuffer,
+            } => {
+                // An offscreen framebuffer (registered from views) wins; otherwise the pass
+                // targets the swapchain image for this frame.
+                let offscreen = d
+                    .registry
+                    .borrow()
+                    .framebuffers
+                    .get(&framebuffer)
+                    .map(|f| (f.framebuffer, f.extent, f.attachments.clone()));
+                let (fb, extent, targets) = match offscreen {
+                    Some((fb, (w, h), targets)) => (
+                        fb,
+                        vk::Extent2D {
+                            width: w,
+                            height: h,
+                        },
+                        Some(targets),
+                    ),
+                    None => {
+                        let (fb, extent) = swapchain_pass(render_pass)?;
+                        (fb, extent, None)
+                    }
+                };
+                let (rp, clear, color_count, has_depth, clear_depth) = {
+                    let reg = d.registry.borrow();
+                    let entry = reg
+                        .render_passes
+                        .get(&render_pass)
+                        .ok_or(SurfaceError::Backend("render pass not registered"))?;
+                    let rp = if targets.is_some() {
+                        entry.offscreen
+                    } else {
+                        entry.render_pass
+                    };
+                    (
+                        rp,
+                        entry.clear,
+                        entry.color_count,
+                        entry.depth_format.is_some(),
+                        entry.clear_depth,
+                    )
+                };
+                if let Some(targets) = targets {
+                    // The pass leaves each attachment in the layout its kind needs.
+                    let mut reg = d.registry.borrow_mut();
+                    for (key, is_depth) in targets {
+                        let layout = if is_depth {
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        } else {
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                        };
+                        reg.images
+                            .get_mut(&key)
+                            .ok_or(SurfaceError::Backend("offscreen target not registered"))?
+                            .layout = layout;
+                    }
+                }
+                // One clear value per attachment: colour first, then depth.
+                let mut clear_values = Vec::with_capacity(2);
+                if color_count > 0 {
+                    clear_values.push(vk::ClearValue {
+                        color: vk::ClearColorValue { float32: clear },
+                    });
+                }
+                if has_depth {
+                    clear_values.push(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: clear_depth,
+                            stencil: 0,
+                        },
+                    });
+                }
+                let info = vk::RenderPassBeginInfo::default()
+                    .render_pass(rp)
+                    .framebuffer(fb)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    })
+                    .clear_values(&clear_values);
+                // SAFETY: `cb` is recording and `info` is complete.
+                unsafe {
+                    d.device
+                        .cmd_begin_render_pass(cb, &info, vk::SubpassContents::INLINE)
+                };
+            }
+            Command::EndRenderPass => unsafe { d.device.cmd_end_render_pass(cb) },
+            Command::TransitionTexture { allocation, usage } => {
+                d.record_image_usage(cb, (allocation.offset(), allocation.size()), usage)
+                    .map_err(|_| SurfaceError::Backend("transition of an unregistered texture"))?;
+            }
+            Command::BeginComputePass | Command::EndComputePass => {
+                return Err(SurfaceError::Backend("compute passes are not implemented"));
+            }
+            Command::BindPipeline { pipeline } => {
+                let (native_pipeline, layout) = {
+                    let reg = d.registry.borrow();
+                    let entry = reg
+                        .pipelines
+                        .get(&pipeline)
+                        .ok_or(SurfaceError::Backend("pipeline not registered"))?;
+                    (entry.pipeline, entry.layout)
+                };
+                pipeline_layout = layout;
+                // SAFETY: recording; the pipeline belongs to this device.
+                unsafe {
+                    d.device.cmd_bind_pipeline(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        native_pipeline,
+                    )
+                };
+            }
+            Command::BindVertexBuffer { slot, allocation } => {
+                let buffer = buffer_for(d, (allocation.offset(), allocation.size()))?;
+                // SAFETY: recording; the buffer is registered and alive.
+                unsafe { d.device.cmd_bind_vertex_buffers(cb, slot, &[buffer], &[0]) };
+            }
+            Command::BindIndexBuffer {
+                allocation,
+                index_type,
+            } => {
+                let buffer = buffer_for(d, (allocation.offset(), allocation.size()))?;
+                let ty = match index_type {
+                    IndexType::U16 => vk::IndexType::UINT16,
+                    IndexType::U32 => vk::IndexType::UINT32,
+                };
+                // SAFETY: as above.
+                unsafe { d.device.cmd_bind_index_buffer(cb, buffer, 0, ty) };
+            }
+            Command::BindGroup { set, group } => {
+                let descriptor = {
+                    let reg = d.registry.borrow();
+                    *reg.bind_groups
+                        .get(&group)
+                        .ok_or(SurfaceError::Backend("bind group not registered"))?
+                };
+                // SAFETY: recording; the layout comes from the bound pipeline.
+                unsafe {
+                    d.device.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        set,
+                        &[descriptor],
+                        &[],
+                    )
+                };
+            }
+            Command::Draw {
+                vertices,
+                instances,
+            } => unsafe { d.device.cmd_draw(cb, vertices, instances, 0, 0) },
+            Command::DrawIndexed { indices, instances } => unsafe {
+                d.device.cmd_draw_indexed(cb, indices, instances, 0, 0, 0)
+            },
+        }
+    }
+    Ok(())
 }
 
 fn buffer_for(d: &Device, key: (u64, u64)) -> Result<vk::Buffer, SurfaceError> {

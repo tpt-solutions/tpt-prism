@@ -247,6 +247,7 @@ mod app {
             }),
             color_blend: ColorBlendState {
                 blend: BlendState::Disabled,
+                write_mask: Default::default(),
             },
             viewport: Viewport {
                 x: 0.0,

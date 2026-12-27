@@ -15,7 +15,7 @@ use std::ffi::CStr;
 use std::rc::Rc;
 
 use ash::{khr, vk, Device as AshDevice, Entry, Instance};
-use tpt_prism_command::ImageUsage;
+use tpt_prism_command::{CommandBuffer, ImageUsage};
 use tpt_prism_contracts::{ensures, requires};
 use tpt_prism_image::memory::{
     Allocation, Bounds, GpuMemory, MemoryError, RangeAllocator, StorageBuffer,
@@ -24,9 +24,11 @@ use tpt_prism_image::{Format, Texture, TextureDesc, TEXTURE_ALIGNMENT};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
     AttachmentDesc, BlendState, CompareOp, CullMode, Framebuffer, FrontFace, GraphicsPipeline,
-    LoadOp, RenderPass, StencilOp, StoreOp, VertexFormat,
+    ColorWriteMask, LoadOp, RenderPass, RenderPassDesc, StencilOp, StoreOp, VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
+
+use super::swapchain::record_commands;
 
 use crate::GpuError;
 
@@ -40,7 +42,10 @@ pub(crate) fn native(call: &'static str) -> impl Fn(vk::Result) -> GpuError {
 
 /// A render pass known to the device.
 pub(crate) struct RenderPassEntry {
+    /// The variant for swapchain images: colour ends in the presentation layout.
     pub(crate) render_pass: vk::RenderPass,
+    /// The variant for offscreen targets: attachments end in their attachment layouts.
+    pub(crate) offscreen: vk::RenderPass,
     pub(crate) clear: [f32; 4],
     pub(crate) color_count: usize,
     /// Format of the depth attachment, if the pass has one.
@@ -70,8 +75,8 @@ pub(crate) struct ImageEntry {
 pub(crate) struct FramebufferEntry {
     pub(crate) framebuffer: vk::Framebuffer,
     pub(crate) extent: (u32, u32),
-    /// Key `(offset, size)` of the texture of the first attachment.
-    pub(crate) target: (u64, u64),
+    /// Every attachment: its texture key `(offset, size)` and whether it is a depth attachment.
+    pub(crate) attachments: Vec<((u64, u64), bool)>,
 }
 
 /// True for formats that are depth (and possibly stencil) attachments.
@@ -97,7 +102,10 @@ fn image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
         .usage(if is_depth_format(desc.format) {
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
         } else {
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT
         })
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
@@ -254,6 +262,19 @@ impl Device {
     /// Fails if the loader is missing, no adapter can present to the window,
     /// or the window kind is not supported on this platform yet.
     pub fn new(window: WindowHandle, memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
+        Self::create(Some(window), memory_bytes)
+    }
+
+    /// Creates a device with no window and no swapchain, for offscreen rendering and
+    /// [`Device::read_texture`].
+    ///
+    /// # Errors
+    /// Fails if the loader is missing or the device has no suitable queue.
+    pub fn new_headless(memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
+        Self::create(None, memory_bytes)
+    }
+
+    fn create(window: Option<WindowHandle>, memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
         // SAFETY: loading the system loader library has no preconditions beyond
         // the library being a Vulkan loader; failure is returned as an error.
         let entry = unsafe { Entry::load() }.map_err(|e| GpuError::Loader(e.to_string()))?;
@@ -261,17 +282,21 @@ impl Device {
         let app = vk::ApplicationInfo::default()
             .application_name(c"tpt-prism")
             .api_version(vk::API_VERSION_1_1);
-        let window_ext = match window {
-            WindowHandle::Win32 { .. } => khr::win32_surface::NAME,
-            WindowHandle::Xlib { .. } => khr::xlib_surface::NAME,
-            WindowHandle::Wayland { .. } => khr::wayland_surface::NAME,
-            WindowHandle::AppKit { .. } => {
-                return Err(GpuError::Unsupported(
-                    "Vulkan on macOS (use the Metal backend)",
-                ));
-            }
-        };
-        let instance_exts = [khr::surface::NAME.as_ptr(), window_ext.as_ptr()];
+        let mut instance_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if let Some(window) = window {
+            let window_ext = match window {
+                WindowHandle::Win32 { .. } => khr::win32_surface::NAME,
+                WindowHandle::Xlib { .. } => khr::xlib_surface::NAME,
+                WindowHandle::Wayland { .. } => khr::wayland_surface::NAME,
+                WindowHandle::AppKit { .. } => {
+                    return Err(GpuError::Unsupported(
+                        "Vulkan on macOS (use the Metal backend)",
+                    ));
+                }
+            };
+            instance_exts.push(khr::surface::NAME.as_ptr());
+            instance_exts.push(window_ext.as_ptr());
+        }
         let instance_info = vk::InstanceCreateInfo::default()
             .application_info(&app)
             .enabled_extension_names(&instance_exts);
@@ -282,7 +307,7 @@ impl Device {
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
         // SAFETY: the handles were validated as non-zero by `tpt_prism_surface::Surface`,
         // and the caller guarantees they name live platform objects.
-        let surface = unsafe {
+        let surface = if let Some(window) = window { unsafe {
             match window {
                 WindowHandle::Win32 { hwnd, hinstance } => {
                     let loader = khr::win32_surface::Instance::new(&entry, &instance);
@@ -308,7 +333,7 @@ impl Device {
                 WindowHandle::AppKit { .. } => unreachable!("rejected above"),
             }
         }
-        .map_err(native("vkCreate*SurfaceKHR"))?;
+        .map_err(native("vkCreate*SurfaceKHR"))? } else { vk::SurfaceKHR::null() };
 
         // SAFETY: the instance is valid for the lifetime of this call.
         let physicals = unsafe { instance.enumerate_physical_devices() }
@@ -321,10 +346,12 @@ impl Device {
             for (index, family) in families.iter().enumerate() {
                 let graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);
                 // SAFETY: `pd` and `surface` belong to this instance.
-                let present = unsafe {
-                    surface_loader.get_physical_device_surface_support(pd, index as u32, surface)
-                }
-                .unwrap_or(false);
+                // Headless devices have no surface to present to, so any graphics queue will do.
+                let present = surface == vk::SurfaceKHR::null()
+                    || unsafe {
+                        surface_loader.get_physical_device_surface_support(pd, index as u32, surface)
+                    }
+                    .unwrap_or(false);
                 if graphics && present {
                     let score = match props.device_type {
                         vk::PhysicalDeviceType::DISCRETE_GPU => 3,
@@ -471,61 +498,18 @@ impl Device {
     /// Fails if the native call fails.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
         // Ids are content hashes, so a registered id is the same description again.
-        if self
-            .registry
-            .borrow()
-            .render_passes
-            .contains_key(&pass.id())
-        {
+        if self.registry.borrow().render_passes.contains_key(&pass.id()) {
             return Ok(());
         }
         let desc = pass.desc();
-        let mut attachments = Vec::new();
-        for color in &desc.color_attachments {
-            attachments.push(attachment_description(color, false));
-        }
-        if let Some(depth) = &desc.depth_attachment {
-            attachments.push(attachment_description(depth, true));
-        }
-        let color_refs: Vec<vk::AttachmentReference> = (0..desc.color_attachments.len())
-            .map(|i| vk::AttachmentReference {
-                attachment: i as u32,
-                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            })
-            .collect();
-        let depth_ref = vk::AttachmentReference {
-            attachment: desc.color_attachments.len() as u32,
-            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        };
-        let mut subpass = vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&color_refs);
-        if desc.depth_attachment.is_some() {
-            subpass = subpass.depth_stencil_attachment(&depth_ref);
-        }
-        // Wait for the presentation engine before writing the attachments.
-        let dependency = vk::SubpassDependency {
-            src_subpass: vk::SUBPASS_EXTERNAL,
-            dst_subpass: 0,
-            src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-            dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-            dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            ..Default::default()
-        };
-        let info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachments)
-            .subpasses(std::slice::from_ref(&subpass))
-            .dependencies(std::slice::from_ref(&dependency));
-        // SAFETY: all referenced slices outlive the call.
-        let render_pass = unsafe { self.device.create_render_pass(&info, None) }
-            .map_err(native("vkCreateRenderPass"))?;
+        // Two variants with the same attachments, so they are compatible with each other.
+        let render_pass = create_native_pass(&self.device, &desc, false)?;
+        let offscreen = create_native_pass(&self.device, &desc, true)?;
         self.registry.borrow_mut().render_passes.insert(
             pass.id(),
             RenderPassEntry {
                 render_pass,
+                offscreen,
                 clear: desc.clear_color,
                 color_count: desc.color_attachments.len(),
                 depth_format: desc.depth_attachment.map(|depth| vk_format(depth.format)),
@@ -704,7 +688,7 @@ impl Device {
         if views.is_empty() {
             return Err(GpuError::Binding("framebuffer has no views"));
         }
-        let (rp, attachments, target) = {
+        let (rp, attachments, keys) = {
             let reg = self.registry.borrow();
             let rp = reg
                 .render_passes
@@ -714,7 +698,7 @@ impl Device {
                 })?
                 .render_pass;
             let mut attachments = Vec::with_capacity(views.len());
-            let mut target = None;
+            let mut keys = Vec::with_capacity(views.len());
             for view in views {
                 let a = view.texture().allocation();
                 let key = (a.offset(), a.size());
@@ -723,9 +707,9 @@ impl Device {
                     .get(&key)
                     .ok_or(GpuError::NotRegistered { kind: "texture" })?;
                 attachments.push(entry.view);
-                target.get_or_insert(key);
+                keys.push((key, entry.aspect.contains(vk::ImageAspectFlags::DEPTH)));
             }
-            (rp, attachments, target.unwrap_or((0, 0)))
+            (rp, attachments, keys)
         };
         let extent = framebuffer.extent();
         let info = vk::FramebufferCreateInfo::default()
@@ -742,7 +726,7 @@ impl Device {
             FramebufferEntry {
                 framebuffer: fb,
                 extent,
-                target,
+                attachments: keys,
             },
         );
         Ok(())
@@ -934,6 +918,242 @@ impl Device {
         Ok(())
     }
 
+    /// Records `commands` and runs them to completion on this device. Every pass must
+    /// target an offscreen framebuffer registered with [`Device::register_framebuffer`].
+    ///
+    /// # Errors
+    /// Fails if a command refers to an unregistered resource, a pass has no offscreen
+    /// framebuffer, or a native call fails.
+    pub fn execute(&self, commands: &CommandBuffer) -> Result<(), GpuError> {
+        self.run_one_time(|cb| {
+            record_commands(self, cb, commands, |_| {
+                Err(tpt_prism_surface::SurfaceError::Backend(
+                    "pass without an offscreen framebuffer",
+                ))
+            })
+            .map_err(surface_to_gpu)
+        })
+    }
+
+    /// Copies the first level and layer of a registered colour texture into host memory and
+    /// returns its texels row by row, four bytes each. The device is idle when this returns.
+    ///
+    /// # Errors
+    /// Fails if the texture is not registered, is not a four-byte colour format, there is
+    /// no room for the staging copy, or a native call fails.
+    pub fn read_texture(&self, texture: &Texture) -> Result<Vec<u8>, GpuError> {
+        let key = (texture.allocation().offset(), texture.allocation().size());
+        let (image, desc, old_layout) = {
+            let reg = self.registry.borrow();
+            let entry = reg
+                .images
+                .get(&key)
+                .ok_or(GpuError::NotRegistered { kind: "texture" })?;
+            (entry.image, entry.desc, entry.layout)
+        };
+        let four_bytes = matches!(
+            desc.format,
+            Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb
+        );
+        if !four_bytes {
+            return Err(GpuError::Unsupported(
+                "readback of a texture that is not four bytes per texel",
+            ));
+        }
+        let (width, height) = (desc.width, desc.height);
+        let size = u64::from(width) * u64::from(height) * 4;
+        let staging = self
+            .memory
+            .ranges
+            .borrow_mut()
+            .allocate(size, 256)
+            .map_err(|_| GpuError::Binding("no room for the readback staging copy"))?;
+        let result = self.copy_to_staging(
+            key,
+            image,
+            (width, height),
+            old_layout,
+            staging,
+            size,
+        );
+        self.memory.ranges.borrow_mut().free(staging);
+        result
+    }
+
+    /// Copies an image into a buffer on the staging range and reads the bytes back.
+    fn copy_to_staging(
+        &self,
+        key: (u64, u64),
+        image: vk::Image,
+        (width, height): (u32, u32),
+        old: vk::ImageLayout,
+        staging: Allocation,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: the info is complete.
+        let buffer =
+            unsafe { self.device.create_buffer(&info, None) }.map_err(native("vkCreateBuffer"))?;
+        // SAFETY: `buffer` is valid.
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        if req.size > staging.size() || staging.offset() % req.alignment.max(1) != 0 {
+            // SAFETY: `buffer` was created above and is not bound.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(GpuError::Binding(
+                "readback staging range does not fit the buffer",
+            ));
+        }
+        // SAFETY: the range was checked against the requirements and is exclusively owned.
+        if let Err(err) =
+            unsafe { self.device.bind_buffer_memory(buffer, self.memory.memory, staging.offset()) }
+        {
+            // SAFETY: `buffer` was created above and is not bound.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(native("vkBindBufferMemory")(err));
+        }
+        // The image goes back to the layout it had. An image that was never drawn to has no
+        // layout to return to, so it is left as a colour attachment.
+        let after = if old == vk::ImageLayout::UNDEFINED {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        } else {
+            old
+        };
+        let color = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let copied = self.run_one_time(|cb| {
+            let to_src = vk::ImageMemoryBarrier::default()
+                .image(image)
+                .old_layout(old)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .subresource_range(color);
+            let back = vk::ImageMemoryBarrier::default()
+                .image(image)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(after)
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .subresource_range(color);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            // SAFETY: recording; every handle belongs to this device and is alive.
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_src],
+                );
+                self.device.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    &[region],
+                );
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[back],
+                );
+            }
+            Ok(())
+        });
+        if let Err(err) = copied {
+            // SAFETY: the buffer is not in use: the submission failed or never happened.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return Err(err);
+        }
+        if let Some(entry) = self.registry.borrow_mut().images.get_mut(&key) {
+            entry.layout = after;
+        }
+        let mut out = vec![0u8; size as usize];
+        // SAFETY: the queue has gone idle, so the copy is complete. The staging range lies in
+        // the mapped block, and the block is host coherent, so no invalidation is needed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.memory.mapped.add(staging.offset() as usize),
+                out.as_mut_ptr(),
+                size as usize,
+            );
+        }
+        // SAFETY: the queue is idle, so the buffer is no longer in use.
+        unsafe { self.device.destroy_buffer(buffer, None) };
+        Ok(out)
+    }
+
+    /// Records with `record`, submits the buffer and waits for the queue to go idle. If
+    /// recording fails nothing is submitted.
+    fn run_one_time(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool belongs to this device and queue family.
+        let cb = unsafe { self.device.allocate_command_buffers(&alloc) }
+            .map_err(native("vkAllocateCommandBuffers"))?[0];
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` was just allocated and is not in use.
+        let recorded = unsafe { self.device.begin_command_buffer(cb, &begin) }
+            .map_err(native("vkBeginCommandBuffer"))
+            .and_then(|()| record(cb))
+            .and_then(|()| {
+                // SAFETY: recording was begun above.
+                unsafe { self.device.end_command_buffer(cb) }
+                    .map_err(native("vkEndCommandBuffer"))
+            });
+        if let Err(err) = recorded {
+            // SAFETY: `cb` came from this pool and was never submitted.
+            unsafe { self.device.free_command_buffers(self.command_pool, &[cb]) };
+            return Err(err);
+        }
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+        // SAFETY: the queue and command buffer belong to this device.
+        let result = unsafe {
+            self.device
+                .queue_submit(self.queue, std::slice::from_ref(&submit), vk::Fence::null())
+                .map_err(native("vkQueueSubmit"))
+                .and_then(|()| {
+                    self.device
+                        .queue_wait_idle(self.queue)
+                        .map_err(native("vkQueueWaitIdle"))
+                })
+        };
+        // SAFETY: the queue is idle, so the buffer is no longer in use.
+        unsafe { self.device.free_command_buffers(self.command_pool, &[cb]) };
+        result
+    }
+
     /// Registers a graphics pipeline. Its render pass must already be registered.
     ///
     /// # Errors
@@ -1060,14 +1280,24 @@ impl Device {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
 
+        let write_mask = color_write_mask(desc.color_blend.write_mask);
         let blend_attachment = match desc.color_blend.blend {
             BlendState::Disabled => vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(write_mask)
                 .blend_enable(false),
             BlendState::SourceOver => vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .color_write_mask(write_mask)
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD),
+            BlendState::Premultiplied => vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(write_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .color_blend_op(vk::BlendOp::ADD)
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
@@ -1291,7 +1521,11 @@ fn full_range(desc: &tpt_prism_image::TextureDesc) -> tpt_prism_image::Subresour
     }
 }
 
-fn attachment_description(attachment: &AttachmentDesc, depth: bool) -> vk::AttachmentDescription {
+fn attachment_description(
+    attachment: &AttachmentDesc,
+    depth: bool,
+    offscreen: bool,
+) -> vk::AttachmentDescription {
     let load = match attachment.load_op {
         LoadOp::Clear => vk::AttachmentLoadOp::CLEAR,
         LoadOp::Load => vk::AttachmentLoadOp::LOAD,
@@ -1301,11 +1535,11 @@ fn attachment_description(attachment: &AttachmentDesc, depth: bool) -> vk::Attac
         StoreOp::Store => vk::AttachmentStoreOp::STORE,
         StoreOp::DontCare => vk::AttachmentStoreOp::DONT_CARE,
     };
-    let final_layout = if depth {
-        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-    } else {
-        // Colour attachments are presented, so they end in the presentation layout.
-        vk::ImageLayout::PRESENT_SRC_KHR
+    let final_layout = match (depth, offscreen) {
+        (true, _) => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        (false, true) => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        // Swapchain colour attachments are presented, so they end in the presentation layout.
+        (false, false) => vk::ImageLayout::PRESENT_SRC_KHR,
     };
     vk::AttachmentDescription::default()
         .format(vk_format(attachment.format))
@@ -1320,6 +1554,79 @@ fn attachment_description(attachment: &AttachmentDesc, depth: bool) -> vk::Attac
             vk::ImageLayout::UNDEFINED
         })
         .final_layout(final_layout)
+}
+
+/// Creates one native render pass for `desc`. The offscreen variant ends each attachment
+/// in the layout that colour or depth use needs, rather than the presentation layout.
+fn create_native_pass(
+    device: &AshDevice,
+    desc: &RenderPassDesc,
+    offscreen: bool,
+) -> Result<vk::RenderPass, GpuError> {
+    let mut attachments = Vec::new();
+    for color in &desc.color_attachments {
+        attachments.push(attachment_description(color, false, offscreen));
+    }
+    if let Some(depth) = &desc.depth_attachment {
+        attachments.push(attachment_description(depth, true, offscreen));
+    }
+    let color_refs: Vec<vk::AttachmentReference> = (0..desc.color_attachments.len())
+        .map(|i| vk::AttachmentReference {
+            attachment: i as u32,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        })
+        .collect();
+    let depth_ref = vk::AttachmentReference {
+        attachment: desc.color_attachments.len() as u32,
+        layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let mut subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_refs);
+    if desc.depth_attachment.is_some() {
+        subpass = subpass.depth_stencil_attachment(&depth_ref);
+    }
+    // Wait for the presentation engine (or earlier passes) before writing the attachments.
+    let dependency = vk::SubpassDependency {
+        src_subpass: vk::SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+        dst_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+        dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ..Default::default()
+    };
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(std::slice::from_ref(&subpass))
+        .dependencies(std::slice::from_ref(&dependency));
+    // SAFETY: all referenced slices outlive the call.
+    unsafe { device.create_render_pass(&info, None) }.map_err(native("vkCreateRenderPass"))
+}
+
+/// The Vulkan colour write flags for a pipeline's channel mask.
+fn color_write_mask(mask: ColorWriteMask) -> vk::ColorComponentFlags {
+    let mut flags = vk::ColorComponentFlags::empty();
+    for (bit, flag) in [
+        (0b0001, vk::ColorComponentFlags::R),
+        (0b0010, vk::ColorComponentFlags::G),
+        (0b0100, vk::ColorComponentFlags::B),
+        (0b1000, vk::ColorComponentFlags::A),
+    ] {
+        if mask.bits & bit != 0 {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
+fn surface_to_gpu(err: tpt_prism_surface::SurfaceError) -> GpuError {
+    match err {
+        tpt_prism_surface::SurfaceError::Backend(msg) => GpuError::Binding(msg),
+        _ => GpuError::Binding("command recording failed"),
+    }
 }
 
 fn shader_module(
@@ -1346,6 +1653,7 @@ impl Drop for Device {
             let reg = self.registry.get_mut();
             for (_, rp) in reg.render_passes.drain() {
                 self.device.destroy_render_pass(rp.render_pass, None);
+                self.device.destroy_render_pass(rp.offscreen, None);
             }
             for (_, p) in reg.pipelines.drain() {
                 self.device.destroy_pipeline(p.pipeline, None);
@@ -1372,7 +1680,9 @@ impl Drop for Device {
             self.device.unmap_memory(self.memory.memory);
             self.device.free_memory(self.memory.memory, None);
             self.device.destroy_device(None);
-            self.surface_loader.destroy_surface(self.surface, None);
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
             self.instance.destroy_instance(None);
         }
     }

@@ -585,14 +585,36 @@ pub struct DepthStencilState {
     pub stencil: Option<StencilFaceState>,
 }
 
-/// Colour blending. v1.0 supports only standard SourceOver alpha blending (spec 4).
+/// Colour blending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendState {
     /// Write source colour unchanged.
     #[default]
     Disabled,
-    /// Standard alpha blending.
+    /// Standard alpha blending with straight (non-premultiplied) source colour.
     SourceOver,
+    /// Alpha blending with premultiplied source colour: `dst = src + dst * (1 - src.a)`.
+    Premultiplied,
+}
+
+/// Which colour channels a pipeline writes. Channels that are not set keep their value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorWriteMask {
+    /// Bit 0 is red, bit 1 green, bit 2 blue, bit 3 alpha.
+    pub bits: u8,
+}
+
+impl ColorWriteMask {
+    /// All four channels.
+    pub const ALL: ColorWriteMask = ColorWriteMask { bits: 0b1111 };
+    /// No channels: the pass writes nothing to the colour attachment.
+    pub const NONE: ColorWriteMask = ColorWriteMask { bits: 0 };
+}
+
+impl Default for ColorWriteMask {
+    fn default() -> Self {
+        ColorWriteMask::ALL
+    }
 }
 
 /// Colour blend state of a pipeline.
@@ -600,6 +622,8 @@ pub enum BlendState {
 pub struct ColorBlendState {
     /// Blend mode.
     pub blend: BlendState,
+    /// Channels written by the pipeline. Defaults to all four.
+    pub write_mask: ColorWriteMask,
 }
 
 /// Everything needed to build a [`GraphicsPipeline`].
