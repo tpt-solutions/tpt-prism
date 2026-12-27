@@ -118,8 +118,9 @@ mod app {
 
         // Texture: allocate, stage the texels, copy them in, then register the image.
         let (tex_width, tex_height, texels) = load_png("checker.png");
+        let mut texture_memory = device.texture_memory();
         let texture = Texture::new(
-            &mut memory,
+            &mut texture_memory,
             TextureDesc {
                 width: tex_width,
                 height: tex_height,

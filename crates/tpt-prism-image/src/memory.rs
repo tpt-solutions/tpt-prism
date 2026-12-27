@@ -45,6 +45,8 @@ pub enum MemoryError {
     },
     /// The allocation is not live in this memory.
     UnknownAllocation,
+    /// The memory cannot be mapped to host memory (device-local textures).
+    NotMappable,
 }
 
 /// Capacity and usage of a memory pool.

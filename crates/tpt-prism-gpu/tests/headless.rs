@@ -113,9 +113,9 @@ fn fixture() -> Option<Fixture> {
         }
         Err(other) => panic!("headless device: {other}"),
     };
-    let mut memory = device.memory();
+    let mut texture_memory = device.texture_memory();
     let target = Texture::new(
-        &mut memory,
+        &mut texture_memory,
         TextureDesc {
             width: SIZE,
             height: SIZE,
@@ -127,6 +127,7 @@ fn fixture() -> Option<Fixture> {
     .expect("target texture");
     device.register_texture(&target).expect("register target");
 
+    let mut memory = device.memory();
     let bytes = vertex_bytes();
     let vertices = StorageBuffer::new(&mut memory, bytes.len().next_multiple_of(256) as u64, 256)
         .expect("vertex buffer");
@@ -188,7 +189,6 @@ fn texel(bytes: &[u8], x: u32, y: u32) -> [u8; 4] {
 }
 
 #[test]
-#[ignore = "blocked: images need device-local memory, but prism allocates every resource from one host-visible block, and an NVIDIA RTX 3050 (driver 610.88) offers no host-visible type for images"]
 fn triangle_is_read_back_from_an_offscreen_target() {
     let Some(fx) = fixture() else { return };
     let pixels = render(
@@ -208,7 +208,6 @@ fn triangle_is_read_back_from_an_offscreen_target() {
 }
 
 #[test]
-#[ignore = "blocked: images need device-local memory, but prism allocates every resource from one host-visible block, and an NVIDIA RTX 3050 (driver 610.88) offers no host-visible type for images"]
 fn premultiplied_blend_matches_disabled_blend_for_opaque_fragments() {
     let Some(fx) = fixture() else { return };
     let plain = render(
@@ -229,7 +228,6 @@ fn premultiplied_blend_matches_disabled_blend_for_opaque_fragments() {
 }
 
 #[test]
-#[ignore = "blocked: images need device-local memory, but prism allocates every resource from one host-visible block, and an NVIDIA RTX 3050 (driver 610.88) offers no host-visible type for images"]
 fn colour_write_mask_none_leaves_the_target_untouched() {
     let Some(fx) = fixture() else { return };
     let pixels = render(
@@ -243,7 +241,6 @@ fn colour_write_mask_none_leaves_the_target_untouched() {
 }
 
 #[test]
-#[ignore = "blocked: images need device-local memory, but prism allocates every resource from one host-visible block, and an NVIDIA RTX 3050 (driver 610.88) offers no host-visible type for images"]
 fn load_keeps_the_contents_of_an_earlier_pass() {
     let Some(fx) = fixture() else { return };
     let first = render(

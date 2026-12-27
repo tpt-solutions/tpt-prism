@@ -32,6 +32,81 @@ use super::swapchain::record_commands;
 
 use crate::GpuError;
 
+/// Allocates a memory block of `bytes` from the first memory type that is in `type_bits`
+/// and has the `wanted` flags. A block that must be mapped has no fallback. A device-local
+/// block falls back to any usable type, which covers integrated GPUs.
+fn allocate_block(
+    device: &AshDevice,
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    wanted: vk::MemoryPropertyFlags,
+    bytes: u64,
+    map: bool,
+) -> Result<Rc<MemoryBlock>, GpuError> {
+    let usable = |flags: vk::MemoryPropertyFlags| {
+        (0..props.memory_type_count).find(|&i| {
+            type_bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags)
+        })
+    };
+    let memory_type = match usable(wanted) {
+        Some(i) => i,
+        None if !map => usable(vk::MemoryPropertyFlags::empty())
+            .ok_or(GpuError::Binding("no memory type usable by images"))?,
+        None => return Err(GpuError::Binding("no host-visible coherent memory type")),
+    };
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(bytes)
+        .memory_type_index(memory_type);
+    // SAFETY: the memory type was chosen from this device's properties.
+    let memory =
+        unsafe { device.allocate_memory(&alloc_info, None) }.map_err(native("vkAllocateMemory"))?;
+    let mapped = if map {
+        // SAFETY: the block is host visible, `bytes` long, and not yet mapped.
+        match unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) } {
+            Ok(ptr) => ptr as *mut u8,
+            Err(err) => {
+                // SAFETY: `memory` was allocated above and is not mapped.
+                unsafe { device.free_memory(memory, None) };
+                return Err(native("vkMapMemory")(err));
+            }
+        }
+    } else {
+        std::ptr::null_mut()
+    };
+    Ok(Rc::new(MemoryBlock {
+        memory,
+        memory_type,
+        mapped,
+        ranges: RefCell::new(RangeAllocator::new(bytes)),
+    }))
+}
+
+/// The memory types that every kind of image the backend creates can use.
+fn image_type_bits(device: &AshDevice) -> Result<u32, GpuError> {
+    let mut bits = u32::MAX;
+    for format in [
+        Format::Rgba8Unorm,
+        Format::Depth32Float,
+        Format::Depth24UnormStencil8,
+    ] {
+        let desc = TextureDesc {
+            width: 1,
+            height: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            format,
+        };
+        // SAFETY: the info is complete; the probe is destroyed before returning.
+        let probe = unsafe { device.create_image(&image_info(&desc), None) }
+            .map_err(native("vkCreateImage"))?;
+        // SAFETY: `probe` is valid.
+        bits &= unsafe { device.get_image_memory_requirements(probe) }.memory_type_bits;
+        // SAFETY: `probe` was created above and is not bound.
+        unsafe { device.destroy_image(probe, None) };
+    }
+    Ok(bits)
+}
+
 /// Maps a native call failure to [`GpuError::Native`].
 pub(crate) fn native(call: &'static str) -> impl Fn(vk::Result) -> GpuError {
     move |result| GpuError::Native {
@@ -149,6 +224,9 @@ impl GpuMemory for VulkanMemory {
     }
 
     fn map(&mut self, allocation: &Allocation) -> Result<&mut [u8], MemoryError> {
+        if self.0.mapped.is_null() {
+            return Err(MemoryError::NotMappable);
+        }
         if !self.0.ranges.borrow().contains(allocation) {
             return Err(MemoryError::UnknownAllocation);
         }
@@ -197,6 +275,7 @@ pub struct Device {
     pub(crate) descriptor_pool: vk::DescriptorPool,
     pub(crate) sampler: vk::Sampler,
     pub(crate) memory: Rc<MemoryBlock>,
+    pub(crate) image_memory: Rc<MemoryBlock>,
     pub(crate) registry: RefCell<Registry>,
 }
 
@@ -262,7 +341,7 @@ impl Device {
     /// Fails if the loader is missing, no adapter can present to the window,
     /// or the window kind is not supported on this platform yet.
     pub fn new(window: WindowHandle, memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
-        Self::create(Some(window), memory_bytes)
+        Self::create(Some(window), memory_bytes, memory_bytes)
     }
 
     /// Creates a device with no window and no swapchain, for offscreen rendering and
@@ -271,10 +350,16 @@ impl Device {
     /// # Errors
     /// Fails if the loader is missing or the device has no suitable queue.
     pub fn new_headless(memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
-        Self::create(None, memory_bytes)
+        Self::create(None, memory_bytes, memory_bytes)
     }
 
-    fn create(window: Option<WindowHandle>, memory_bytes: u64) -> Result<Rc<Device>, GpuError> {
+    /// `memory_bytes` sizes the host-visible block for buffers, and `image_bytes` the
+    /// device-local block for textures.
+    fn create(
+        window: Option<WindowHandle>,
+        memory_bytes: u64,
+        image_bytes: u64,
+    ) -> Result<Rc<Device>, GpuError> {
         // SAFETY: loading the system loader library has no preconditions beyond
         // the library being a Vulkan loader; failure is returned as an error.
         let entry = unsafe { Entry::load() }.map_err(|e| GpuError::Loader(e.to_string()))?;
@@ -442,33 +527,25 @@ impl Device {
         unsafe { device.destroy_buffer(probe, None) };
         // SAFETY: `physical` is valid for this instance.
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let memory_type = (0..mem_props.memory_type_count)
-            .find(|&i| {
-                type_bits & (1 << i) != 0
-                    && mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(wanted)
-            })
-            .ok_or(GpuError::Binding("no host-visible coherent memory type"))?;
-
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(memory_bytes)
-            .memory_type_index(memory_type);
-        // SAFETY: the memory type was chosen from this device's properties.
-        let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-            .map_err(native("vkAllocateMemory"))?;
-        // SAFETY: the whole block is host visible and not yet mapped.
-        let mapped =
-            unsafe { device.map_memory(memory, 0, memory_bytes, vk::MemoryMapFlags::empty()) }
-                .map_err(native("vkMapMemory"))? as *mut u8;
-
-        let memory = Rc::new(MemoryBlock {
-            memory,
-            memory_type,
-            mapped,
-            ranges: RefCell::new(RangeAllocator::new(memory_bytes)),
-        });
+        // Buffers and readback staging: host-visible and mapped, so they can be written and read.
+        let memory = allocate_block(
+            &device,
+            &mem_props,
+            type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            memory_bytes,
+            true,
+        )?;
+        // Textures: device-local. Discrete GPUs do not let images live in host-visible memory,
+        // so this block is never mapped.
+        let image_memory = allocate_block(
+            &device,
+            &mem_props,
+            image_type_bits(&device)?,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            image_bytes,
+            false,
+        )?;
 
         Ok(Rc::new(Device {
             entry,
@@ -483,13 +560,20 @@ impl Device {
             descriptor_pool,
             sampler,
             memory,
+            image_memory,
             registry: RefCell::new(Registry::default()),
         }))
     }
 
-    /// A handle to the device memory block. Allocate buffers and textures from it.
+    /// The host-visible memory block. Allocate buffers from it. Textures need
+    /// [`Device::texture_memory`].
     pub fn memory(&self) -> VulkanMemory {
         VulkanMemory(self.memory.clone())
+    }
+
+    /// The device-local memory block. Allocate textures from it. It cannot be mapped.
+    pub fn texture_memory(&self) -> VulkanMemory {
+        VulkanMemory(self.image_memory.clone())
     }
 
     /// Registers a render pass so pipelines and framebuffers can use it.
@@ -544,7 +628,7 @@ impl Device {
             unsafe { self.device.create_buffer(&info, None) }.map_err(native("vkCreateBuffer"))?;
         // SAFETY: `vk_buffer` is valid.
         let req = unsafe { self.device.get_buffer_memory_requirements(vk_buffer) };
-        self.check_binding(&req, allocation, buffer.alignment())?;
+        self.check_binding(&self.memory, &req, allocation, buffer.alignment())?;
         // SAFETY: the range was checked against the requirements and is exclusively
         // owned by this buffer (ranges never overlap).
         unsafe {
@@ -559,11 +643,12 @@ impl Device {
     /// Checks that `allocation` can hold a resource with `req`.
     fn check_binding(
         &self,
+        block: &MemoryBlock,
         req: &vk::MemoryRequirements,
         allocation: Allocation,
         min_alignment: u64,
     ) -> Result<(), GpuError> {
-        if req.memory_type_bits & (1 << self.memory.memory_type) == 0 {
+        if req.memory_type_bits & (1 << block.memory_type) == 0 {
             return Err(GpuError::Binding(
                 "memory type not usable for this resource",
             ));
@@ -615,7 +700,9 @@ impl Device {
             unsafe { self.device.create_image(&info, None) }.map_err(native("vkCreateImage"))?;
         // SAFETY: `image` is valid.
         let req = unsafe { self.device.get_image_memory_requirements(image) };
-        if let Err(err) = self.check_binding(&req, allocation, TEXTURE_ALIGNMENT) {
+        if let Err(err) =
+            self.check_binding(&self.image_memory, &req, allocation, TEXTURE_ALIGNMENT)
+        {
             // SAFETY: `image` was created above and is not registered or bound.
             unsafe { self.device.destroy_image(image, None) };
             return Err(err);
@@ -623,7 +710,7 @@ impl Device {
         // SAFETY: the range was checked against the requirements and is exclusively owned.
         unsafe {
             self.device
-                .bind_image_memory(image, self.memory.memory, allocation.offset())
+                .bind_image_memory(image, self.image_memory.memory, allocation.offset())
         }
         .map_err(native("vkBindImageMemory"))?;
 
@@ -1679,6 +1766,7 @@ impl Drop for Device {
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.unmap_memory(self.memory.memory);
             self.device.free_memory(self.memory.memory, None);
+            self.device.free_memory(self.image_memory.memory, None);
             self.device.destroy_device(None);
             if self.surface != vk::SurfaceKHR::null() {
                 self.surface_loader.destroy_surface(self.surface, None);
