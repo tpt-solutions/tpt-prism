@@ -72,6 +72,7 @@ pub(crate) fn dxgi_format(format: Format) -> Result<DXGI_FORMAT, GpuError> {
         Format::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
         Format::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
         Format::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
         Format::Depth32Float | Format::Depth24UnormStencil8 => {
             return Err(GpuError::Unsupported("depth formats on DX12"))
         }

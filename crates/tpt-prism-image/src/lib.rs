@@ -23,6 +23,8 @@ pub enum Format {
     Bgra8UnormSrgb,
     /// 16-bit float RGBA.
     Rgba16Float,
+    /// 32-bit float RGBA.
+    Rgba32Float,
     /// 32-bit float depth.
     Depth32Float,
     /// 24-bit unsigned normalised depth with 8-bit stencil.
@@ -40,6 +42,7 @@ impl Format {
             | Format::Depth32Float
             | Format::Depth24UnormStencil8 => 4,
             Format::Rgba16Float => 8,
+            Format::Rgba32Float => 16,
         }
     }
 

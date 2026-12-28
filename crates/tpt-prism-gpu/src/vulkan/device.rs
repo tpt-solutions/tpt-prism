@@ -287,6 +287,7 @@ fn vk_format(format: Format) -> vk::Format {
         Format::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
         Format::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
         Format::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         Format::Depth32Float => vk::Format::D32_SFLOAT,
         Format::Depth24UnormStencil8 => vk::Format::D24_UNORM_S8_UINT,
     }
@@ -1165,17 +1166,11 @@ impl Device {
                 .ok_or(GpuError::NotRegistered { kind: "texture" })?;
             (entry.image, entry.desc, entry.layout)
         };
-        let four_bytes = matches!(
-            desc.format,
-            Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb
-        );
-        if !four_bytes {
-            return Err(GpuError::Unsupported(
-                "readback of a texture that is not four bytes per texel",
-            ));
+        if desc.format.is_depth() {
+            return Err(GpuError::Unsupported("readback of a depth texture"));
         }
         let (width, height) = (desc.width, desc.height);
-        let size = u64::from(width) * u64::from(height) * 4;
+        let size = u64::from(width) * u64::from(height) * desc.format.bytes_per_texel();
         let staging = self
             .memory
             .ranges
