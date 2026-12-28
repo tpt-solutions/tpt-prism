@@ -11,15 +11,33 @@ before recording a command that uses it.
 
 | Backend | Module | Platforms | Status |
 | --- | --- | --- | --- |
-| Vulkan (`ash` 0.38, loaded at run time) | `vulkan` | Windows (Win32); Linux (X11, Wayland) | Win32 verified on Windows: clear, triangle, textured quad, cube. Lit cube, shadow map and sprites verified through `tpt-nova`. Linux compile-checked only. |
-| DX12 (`windows` 0.62) | `dx12` | Windows | Verified on Windows: clear, triangle, textured quad, cube. Lit cube with shadow map verified through `tpt-nova`. Stencil and mip-chain uploads not supported. |
+| Vulkan (`ash` 0.38, loaded at run time) | `vulkan` | Windows (Win32); Linux (X11, Wayland) | Win32 verified on Windows: clear, triangle, textured quad, cube. Lit cube, shadow map and sprites verified through `tpt-nova`. Headless offscreen targets, readback, texture copy and two-sided stencil tested on an NVIDIA RTX 3050. Linux compile-checked only. |
+| DX12 (`windows` 0.62) | `dx12` | Windows | Verified on Windows: clear, triangle, textured quad, cube. Lit cube with shadow map verified through `tpt-nova`. Stencil state, stencil reference, texture copy, and mip-chain uploads not supported. |
 | Metal (`objc2-metal` 0.3) | `metal` | macOS | Device, `CAMetalLayer` swapchain and clear passes compile for macOS. Not run yet. Pipelines and draws not supported. |
 
 Vulkan and DX12 support depth attachments (`Depth32Float`) in swapchain passes. The
 swapchain owns the depth buffer and recreates it on resize. They also support offscreen
 depth targets that a later pass samples, such as a shadow map. A texture moves between the
-depth-target and shader-read states with `CommandEncoder::transition_texture`, which
-records the Vulkan barrier or the DX12 resource transition.
+depth-target, colour-target and shader-read states with `CommandEncoder::transition_texture`,
+which records the Vulkan barrier or the DX12 resource transition.
+
+### Headless Vulkan
+
+`Device::new_headless` creates a Vulkan device with no window or swapchain, for offscreen
+rendering. `Device::execute` runs a recorded `CommandBuffer`, and `Device::read_texture`
+copies a colour texture back to host memory. Textures live in a device-local memory block
+and buffers in a host-visible one, so discrete GPUs can hold colour and depth images.
+
+The headless tests in `tests/` skip, rather than fail, on a machine with a Vulkan loader but
+no installed driver.
+
+Vulkan `copy_texture` copies a region between two colour textures of the same format.
+Two-sided stencil state uses dynamic stencil reference set with
+`CommandEncoder::set_stencil_reference`. Both are unsupported on DX12.
+
+Resources are released with `Device::release_texture`, `Device::release_buffer` and
+`Device::reset_bindings`, which destroy the native objects and return descriptor sets to the
+pool.
 
 ## Examples
 
@@ -30,6 +48,9 @@ cargo run -p tpt-prism-gpu --example clear_window -- 600
 cargo run -p tpt-prism-gpu --example triangle -- 600
 cargo run -p tpt-prism-gpu --example textured_quad -- 600
 cargo run -p tpt-prism-gpu --example cube -- 600
+cargo run -p tpt-prism-gpu --example dx12_clear_window -- 600
+cargo run -p tpt-prism-gpu --example dx12_triangle -- 600
+cargo run -p tpt-prism-gpu --example dx12_textured_quad -- 600
 cargo run -p tpt-prism-gpu --example dx12_cube -- 600
 ```
 
