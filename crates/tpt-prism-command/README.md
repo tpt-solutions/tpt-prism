@@ -7,13 +7,16 @@ is legal right now, so an illegal call does not compile:
 
 - `Idle`: the start state. A render pass or compute pass can begin here.
 - `InRenderPass`: `bind_pipeline`, `bind_vertex_buffer`, `bind_index_buffer`,
-  `bind_group`, `draw` and `draw_indexed` exist only here.
+  `bind_group`, `set_stencil_reference`, `draw`, `draw_range` and `draw_indexed` exist
+  only here. `draw_range` starts at a given vertex, so many draws can share one buffer.
 - `InComputePass`: a stub. Compute is out of scope for v0.1.
 
 Between render passes, `transition_texture(&texture, ImageUsage)` moves a texture to the
-state the next use needs. A pass that writes a depth target must be followed by a transition
-to `ImageUsage::ShaderRead` before a later pass samples it. `CommandBuffer::extend` joins
-several passes into one submission.
+state the next use needs: `DepthTarget`, `ColorTarget` (a colour attachment) or `ShaderRead`.
+A pass that writes a depth target must be followed by a transition to `ImageUsage::ShaderRead`
+before a later pass samples it. `copy_texture(&src, &dst, width, height)` copies the top-left
+region of mip 0, layer 0 between two colour textures of the same format; each texture keeps the
+layout it had. `CommandBuffer::extend` joins several passes into one submission.
 
 Recorded commands refer to resources by the ids the backend assigned. A backend executes the
 buffer in `tpt-prism-gpu`.
