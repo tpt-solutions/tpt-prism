@@ -390,8 +390,18 @@ impl Device {
             .application_info(&app)
             .enabled_extension_names(&instance_exts);
         // SAFETY: `instance_info` and everything it points to live across the call.
-        let instance = unsafe { entry.create_instance(&instance_info, None) }
-            .map_err(native("vkCreateInstance"))?;
+        let instance =
+            unsafe { entry.create_instance(&instance_info, None) }.map_err(|result| {
+                if result == vk::Result::ERROR_INCOMPATIBLE_DRIVER {
+                    // The loader is present but no installed driver (ICD) matches it, so this
+                    // machine has no usable Vulkan. Report it like a missing loader.
+                    GpuError::Loader(
+                        "no Vulkan driver is installed (VK_ERROR_INCOMPATIBLE_DRIVER)".into(),
+                    )
+                } else {
+                    native("vkCreateInstance")(result)
+                }
+            })?;
 
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
         // SAFETY: the handles were validated as non-zero by `tpt_prism_surface::Surface`,
@@ -591,8 +601,8 @@ impl Device {
         }
         let desc = pass.desc();
         // Two variants with the same attachments, so they are compatible with each other.
-        let render_pass = create_native_pass(&self.device, &desc, false)?;
-        let offscreen = create_native_pass(&self.device, &desc, true)?;
+        let render_pass = create_native_pass(&self.device, desc, false)?;
+        let offscreen = create_native_pass(&self.device, desc, true)?;
         self.registry.borrow_mut().render_passes.insert(
             pass.id(),
             RenderPassEntry {
@@ -895,13 +905,13 @@ impl Device {
             return Err(GpuError::Binding("copy source and destination are the same texture"));
         }
         let mut reg = self.registry.borrow_mut();
-        let (src_entry, dst_entry) = {
-            let [Some(s), Some(d)] = reg.images.get_disjoint_mut([&src, &dst]) else {
-                return Err(GpuError::NotRegistered { kind: "texture" });
-            };
-            (s, d)
+        // `src != dst` (checked above), so these are two distinct entries. Both are only read
+        // until the new layouts are written back at the end.
+        let (Some(src_entry), Some(dst_entry)) = (reg.images.get(&src), reg.images.get(&dst))
+        else {
+            return Err(GpuError::NotRegistered { kind: "texture" });
         };
-        for entry in [&*src_entry, &*dst_entry] {
+        for entry in [src_entry, dst_entry] {
             if entry.aspect != vk::ImageAspectFlags::COLOR {
                 return Err(GpuError::Unsupported("copy of a depth texture"));
             }
@@ -909,7 +919,7 @@ impl Device {
         if src_entry.desc.format != dst_entry.desc.format {
             return Err(GpuError::Unsupported("copy between textures of different formats"));
         }
-        for entry in [&*src_entry, &*dst_entry] {
+        for entry in [src_entry, dst_entry] {
             if width > entry.desc.width || height > entry.desc.height {
                 return Err(GpuError::Binding("copy extent is larger than a texture"));
             }
@@ -999,8 +1009,15 @@ impl Device {
                 ],
             );
         }
-        src_entry.layout = src_after;
-        dst_entry.layout = dst_after;
+        // Both entries were found above, and `src != dst`, so these lookups succeed.
+        reg.images
+            .get_mut(&src)
+            .expect("source texture is registered")
+            .layout = src_after;
+        reg.images
+            .get_mut(&dst)
+            .expect("destination texture is registered")
+            .layout = dst_after;
         Ok(())
     }
 

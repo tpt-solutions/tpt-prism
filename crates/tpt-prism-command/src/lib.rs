@@ -271,13 +271,14 @@ impl<'b> CommandEncoder<'b, InRenderPass> {
         });
     }
 
-    /// Records a non-indexed draw.
     /// Sets the stencil reference value for the draws that follow. A pipeline with stencil
     /// state needs a reference value before its first draw.
     pub fn set_stencil_reference(&mut self, value: u32) {
         self.record(Command::SetStencilReference { value });
     }
 
+    /// Records a non-indexed draw of `vertices` vertices, starting at vertex 0, with `instances`
+    /// instances.
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         self.record(Command::Draw {
             first_vertex: 0,
