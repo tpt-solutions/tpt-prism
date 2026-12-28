@@ -199,8 +199,8 @@ pub(crate) struct Registry {
     /// Keyed by the framebuffer's content id.
     pub(crate) framebuffers: HashMap<u64, FramebufferEntry>,
     pub(crate) bind_groups: HashMap<u64, vk::DescriptorSet>,
-    /// Descriptor set layouts created for pipelines and bind groups, destroyed with the device.
-    pub(crate) set_layouts: Vec<vk::DescriptorSetLayout>,
+    /// Descriptor set layouts, cached by their bindings and destroyed with the device.
+    pub(crate) set_layouts: HashMap<Vec<(u32, i32)>, vk::DescriptorSetLayout>,
 }
 
 /// The host-visible memory block that backs all device resources.
@@ -1399,7 +1399,7 @@ impl Device {
 
         let mut set_layouts = Vec::new();
         for layout in &desc.bind_group_layouts {
-            set_layouts.push(self.create_set_layout(layout)?);
+            set_layouts.push(self.set_layout_for(layout)?);
         }
         let pipeline_layout_info =
             vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
@@ -1409,7 +1409,6 @@ impl Device {
                 .create_pipeline_layout(&pipeline_layout_info, None)
         }
         .map_err(native("vkCreatePipelineLayout"))?;
-        self.registry.borrow_mut().set_layouts.extend(set_layouts);
 
         let entry = c"main";
         let stages = [
@@ -1589,10 +1588,20 @@ impl Device {
         Ok(())
     }
 
-    fn create_set_layout(
+    /// The descriptor set layout for `layout`. Layouts with the same bindings share one native
+    /// layout, so per-command bind groups do not create a layout each.
+    fn set_layout_for(
         &self,
         layout: &BindGroupLayout,
     ) -> Result<vk::DescriptorSetLayout, GpuError> {
+        let key: Vec<(u32, i32)> = layout
+            .entries()
+            .iter()
+            .map(|e| (e.binding, descriptor_type(e.ty).as_raw()))
+            .collect();
+        if let Some(&cached) = self.registry.borrow().set_layouts.get(&key) {
+            return Ok(cached);
+        }
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = layout
             .entries()
             .iter()
@@ -1610,6 +1619,7 @@ impl Device {
         // destroyed exactly once, when the device drops.
         let set_layout = unsafe { self.device.create_descriptor_set_layout(&info, None) }
             .map_err(native("vkCreateDescriptorSetLayout"))?;
+        self.registry.borrow_mut().set_layouts.insert(key, set_layout);
         Ok(set_layout)
     }
 
@@ -1627,7 +1637,7 @@ impl Device {
         if self.registry.borrow().bind_groups.contains_key(&group.id()) {
             return Ok(());
         }
-        let set_layout = self.create_set_layout(layout)?;
+        let set_layout = self.set_layout_for(layout)?;
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
             .set_layouts(std::slice::from_ref(&set_layout));
@@ -1703,9 +1713,78 @@ impl Device {
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         drop(reg);
         let mut reg = self.registry.borrow_mut();
-        reg.set_layouts.push(set_layout);
         reg.bind_groups.insert(group.id(), set);
         Ok(())
+    }
+
+    /// Forgets every bind group and returns their descriptor sets to the pool. The device is
+    /// idle when this returns. Bind groups must be registered again before a command uses them.
+    ///
+    /// # Errors
+    /// Fails if the device cannot be waited on or the pool cannot be reset.
+    pub fn reset_bindings(&self) -> Result<(), GpuError> {
+        // SAFETY: the device and pool belong to this device; waiting makes the reset safe.
+        unsafe {
+            self.device.device_wait_idle().map_err(native("vkDeviceWaitIdle"))?;
+            self.device
+                .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
+                .map_err(native("vkResetDescriptorPool"))?;
+        }
+        self.registry.borrow_mut().bind_groups.clear();
+        Ok(())
+    }
+
+    /// Destroys the native image of a registered texture and forgets it. Framebuffers that
+    /// use the texture are destroyed too, and every bind group is forgotten, because their
+    /// ids are content hashes that a reused allocation could match. Call [`Texture::free`]
+    /// afterwards to release its memory.
+    ///
+    /// # Errors
+    /// Fails if the device cannot be waited on or the bindings cannot be reset.
+    pub fn release_texture(&self, texture: &Texture) -> Result<(), GpuError> {
+        let key = (texture.allocation().offset(), texture.allocation().size());
+        // SAFETY: waiting makes every recorded use of the image finished before it is destroyed.
+        unsafe { self.device.device_wait_idle() }.map_err(native("vkDeviceWaitIdle"))?;
+        {
+            let mut reg = self.registry.borrow_mut();
+            let stale: Vec<u64> = reg
+                .framebuffers
+                .iter()
+                .filter(|(_, fb)| fb.attachments.iter().any(|(k, _)| *k == key))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stale {
+                if let Some(fb) = reg.framebuffers.remove(&id) {
+                    // SAFETY: the device is idle and the framebuffer was created here.
+                    unsafe { self.device.destroy_framebuffer(fb.framebuffer, None) };
+                }
+            }
+            if let Some(image) = reg.images.remove(&key) {
+                // SAFETY: the device is idle; the view and image were created here.
+                unsafe {
+                    self.device.destroy_image_view(image.view, None);
+                    self.device.destroy_image(image.image, None);
+                }
+            }
+        }
+        self.reset_bindings()
+    }
+
+    /// Destroys the native buffer of a registered buffer and forgets it, and forgets every
+    /// bind group (see [`Device::release_texture`]). Call [`StorageBuffer::free`] afterwards.
+    ///
+    /// # Errors
+    /// Fails if the device cannot be waited on or the bindings cannot be reset.
+    pub fn release_buffer(&self, buffer: &StorageBuffer) -> Result<(), GpuError> {
+        let key = (buffer.allocation().offset(), buffer.allocation().size());
+        // SAFETY: waiting makes every recorded use of the buffer finished before it is destroyed.
+        unsafe { self.device.device_wait_idle() }.map_err(native("vkDeviceWaitIdle"))?;
+        let removed = self.registry.borrow_mut().buffers.remove(&key);
+        if let Some(vk_buffer) = removed {
+            // SAFETY: the device is idle; the buffer was created and bound by this device.
+            unsafe { self.device.destroy_buffer(vk_buffer, None) };
+        }
+        self.reset_bindings()
     }
 
     /// Native image and view for a registered texture, for presentation tests and tooling.
@@ -1891,7 +1970,7 @@ impl Drop for Device {
             for (_, buffer) in reg.buffers.drain() {
                 self.device.destroy_buffer(buffer, None);
             }
-            for layout in reg.set_layouts.drain(..) {
+            for (_, layout) in reg.set_layouts.drain() {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
             self.device.destroy_sampler(self.sampler, None);
