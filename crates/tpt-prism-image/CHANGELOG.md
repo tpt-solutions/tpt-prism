@@ -15,7 +15,7 @@ is at [CHANGELOG.md](https://github.com/tpt-solutions/tpt-prism/blob/master/CHAN
 - `Sampler` with linear filtering and clamp-to-edge addressing.
 - `UniformBuffer` (256-byte aligned) and column-major `Mat4` with right-handed perspective (depth in [0, 1]), `translation`, `rotation_x` and `rotation_y`.
 - `Format` with `Depth32Float` and `Depth24UnormStencil8`.
-
+- `Format::Rgba32Float`, a 16-byte-per-texel float colour format.
 - `Texture::new_with_bytes`, which allocates at least a backend-supplied byte size.
 
 ### Changed

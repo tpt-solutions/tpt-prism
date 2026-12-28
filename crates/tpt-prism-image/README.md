@@ -16,6 +16,8 @@ Textures, image views, samplers, uniform buffers and the interim GPU memory allo
   created over a validated `SubresourceRange`, so an out-of-range mip or layer is rejected
   when the view is made, not later. `Texture::new_with_bytes` takes a minimum allocation
   size, for when the backend's driver needs more than the texel count.
+- **`Format`**: 8-bit RGBA and BGRA (unorm and sRGB), `Rgba16Float`, `Rgba32Float` (16 bytes
+  per texel), and the depth formats `Depth32Float` and `Depth24UnormStencil8`.
 - **`Sampler`**: linear filtering with clamp-to-edge addressing.
 - **`UniformBuffer`** and **`Mat4`**: 256-byte aligned uniform storage, and a column-major
   matrix with right-handed perspective (depth in `[0, 1]`) and rotation helpers.
