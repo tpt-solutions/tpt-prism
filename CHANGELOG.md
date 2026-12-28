@@ -7,6 +7,14 @@ All notable changes to tpt-prism are recorded here. The format follows
 
 ### Added
 
+- Headless Vulkan device: `Device::new_headless` creates a device with no window or swapchain. `Device::execute` records and runs a command buffer, and `Device::read_texture` copies a colour texture back to host memory. Offscreen colour targets are readable, and Vulkan tests for them run on an NVIDIA RTX 3050.
+- Texture copy between passes: `CommandEncoder::copy_texture` copies the top-left region of mip 0, layer 0 between two colour textures of the same format. Vulkan only; DX12 reports it as unsupported.
+- `ImageUsage::ColorTarget` moves a texture to the colour attachment layout, so a pass can draw into a texture an earlier pass sampled.
+- `CommandEncoder::draw_range` draws a run of vertices from a shared buffer (`Command::Draw` gains `first_vertex`), so many fills can share one vertex buffer.
+- Two-sided stencil state with `StencilFaceState` for front and back faces, read and write masks, and `StencilOp::IncrementWrap` and `DecrementWrap`. The reference value is set per draw with `CommandEncoder::set_stencil_reference`. Vulkan only; DX12 reports the reference as unsupported.
+- `BlendState::Premultiplied` for premultiplied-alpha blending, and `ColorWriteMask` on `ColorBlendState` to choose which channels a pipeline writes (Vulkan and DX12).
+- `Format::Rgba32Float` (16 bytes per texel), on Vulkan and DX12. Readback accepts any colour format. Depth textures still cannot be read back.
+- Resource release: `Device::release_texture`, `Device::release_buffer` and `Device::reset_bindings` on Vulkan. Releasing destroys the native object and drops framebuffers that use it.
 - Offscreen depth targets on Vulkan and DX12: a render pass can write a depth texture that a later pass samples. `CommandEncoder::transition_texture` with `ImageUsage` moves a texture between the depth-target and shader-read states, and `CommandBuffer::extend` joins several passes into one submission.
 - Shadow map path: a depth-only pass (`shadow` shader) into a 1024 x 1024 `Depth32Float` target, then a shader read in the lit cube shader. Verified on DX12 and Vulkan (0 validation errors) through `tpt-nova`.
 - Embedded shaders for the lit cube (`lit_cube`, directional light), the shadow pass (`shadow`) and sprites (`sprite`, alpha-blended), SPIR-V and DXIL.
@@ -62,16 +70,25 @@ All notable changes to tpt-prism are recorded here. The format follows
 - Bind group ids are content hashes. They used to come from a global counter, so an identical group rebuilt each frame got a new id.
 - The CI Kani proof job is removed because it took too long. Spec 2.4.3 still requires a bounded model checker in CI, so a replacement is an open decision (see `todo.md`). The Kani harnesses remain and run locally under `cargo kani`.
 - Texture allocations are never smaller than the texel count, and are sized by the backend when the driver needs more.
+- Textures are placed in a device-local memory block on Vulkan (`Device::texture_memory`). Buffers and readback staging stay in the host-visible block (`Device::memory`). Discrete GPUs cannot hold colour or depth images in host-visible memory, so offscreen targets failed there before. `Device::new` and `new_headless` size both blocks from one argument.
+- The shaders moved to `crates/tpt-prism-gpu/shaders/compiled/`, so the compiled SPIR-V and DXIL ship in the published `tpt-prism-gpu` package.
+- Breaking: `DepthStencilState::stencil` is a two-sided `StencilState` with `front` and `back` faces, not a single face.
+- Set layouts are cached by their bindings, so a bind group no longer creates a new layout each time.
 
 ### Fixed
 
 - Vulkan: the render-finished semaphore is one per swapchain image.
 - Vulkan: descriptor set layouts are registered once. A double destroy at teardown caused a crash (`C0000374`).
+- Vulkan: `Texture::free` and `StorageBuffer::free` released only the memory. The image or buffer stayed registered under the same key, so a reused range returned the old object, and bind groups and framebuffers could match stale resources. Release now destroys the native object.
+- Vulkan: descriptor sets were never returned to the pool, so long-running frames exhausted it. `reset_bindings` returns every set.
+- Vulkan: `upload_texture` left the layout at `UNDEFINED` after writing, so the next transition discarded the texels.
+- Vulkan: reading back a 1 x 1 texture allocated less staging memory than the buffer requires. The allocation is now rounded to 256 bytes.
+- Vulkan: a loader with no installed driver (`VK_ERROR_INCOMPATIBLE_DRIVER`) is reported as a loader error, so the headless tests skip instead of panicking.
 
 ### Known gaps
 
 - Metal pipelines and draws are not implemented, and the Metal triangle needs offline `.metallib` shaders.
-- DX12 does not support stencil state, compute or mip-chain uploads.
+- DX12 does not support stencil state or stencil reference, texture copies, compute or mip-chain uploads.
 - Linux Vulkan is compile-checked only and has not been run.
 - `tpt-matrix` does not implement `GpuMemory` yet. This is deferred until compute and graphics share one device.
 - No release has been published. Publishing is excluded by request.

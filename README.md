@@ -42,7 +42,9 @@ Each crate has its own README and CHANGELOG.
 
 The backend-agnostic layers are implemented and tested. Vulkan and DX12 run on
 Windows: clear, triangle, textured quad, depth-tested cube, and, through
-`tpt-nova`, a lit cube with a shadow map and sprites. Linux code is
+`tpt-nova`, a lit cube with a shadow map and sprites. Vulkan also has headless
+offscreen targets, readback, texture copies, two-sided stencil and colour-target
+transitions, tested without a window on an NVIDIA RTX 3050. Linux code is
 compile-checked only. The Metal backend compiles for macOS but has not been run.
 The CI workflow is written but has not yet run on GitHub runners.
 See [todo.md](todo.md) for the full plan and what remains.
@@ -55,8 +57,9 @@ The following are in scope for v1.0:
 - Surfaces and swapchains, with present modes `VSync`, `Immediate` and `Mailbox`
 - Explicit render passes and framebuffers
 - Graphics pipelines with vertex input, rasterization, depth/stencil (Phase 4),
-  and SourceOver alpha blending
-- Command recording with type-state, including draw and indexed draw
+  SourceOver and premultiplied alpha blending, and colour write masks
+- Command recording with type-state, including draw, indexed draw, texture copy
+  and transitions between passes
 - Textures with mipmaps, image views, and linear clamp-to-edge samplers
 - Uniform buffers for MVP matrices
 
