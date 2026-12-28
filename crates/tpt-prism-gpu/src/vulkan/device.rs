@@ -1097,7 +1097,12 @@ impl Device {
                 &[],
                 &[to_sampled],
             );
-        })
+        })?;
+        // The image is now in the sampled layout. Record it, so later transitions start from it.
+        if let Some(entry) = self.registry.borrow_mut().images.get_mut(&image_key) {
+            entry.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        Ok(())
     }
 
     /// Records and runs one command buffer, waiting for it to finish.
@@ -1176,7 +1181,8 @@ impl Device {
             .memory
             .ranges
             .borrow_mut()
-            .allocate(size, 256)
+            // Round up: a buffer's memory requirement can exceed a tiny texture's texel count.
+            .allocate(size.max(256).next_multiple_of(256), 256)
             .map_err(|_| GpuError::Binding("no room for the readback staging copy"))?;
         let result = self.copy_to_staging(
             key,
