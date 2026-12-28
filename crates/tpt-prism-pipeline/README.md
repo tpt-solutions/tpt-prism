@@ -12,8 +12,15 @@ Render passes, framebuffers, graphics pipelines and bind groups for
   construction. `create_external_framebuffer` makes one whose images the backend owns, such
   as swapchain images.
 - **`GraphicsPipeline`**: vertex input, rasterisation (cull mode, front face), depth and
-  stencil state, SourceOver blending, viewport and scissor. Explicit state, no defaults
+  stencil state, colour blending, viewport and scissor. Explicit state, no defaults
   applied behind your back.
+- **Blending and write masks**: `BlendState` is `Disabled`, `SourceOver` (straight alpha) or
+  `Premultiplied`. `ColorWriteMask` on `ColorBlendState` chooses which channels a pipeline
+  writes; it defaults to all four.
+- **Stencil**: `DepthStencilState::stencil` is a two-sided `StencilState` with `front` and
+  `back` faces, each with its own compare and ops. `StencilOp` includes `IncrementWrap` and
+  `DecrementWrap`. The reference value is not part of the pipeline; it is set per draw on the
+  command encoder.
 - **`bindings`**: `BindGroupLayout` and `BindGroup`, checked at construction.
   `MAX_BIND_GROUPS` bounds the number of sets.
 - **Depth attachments**: a pass may have one depth attachment. Depth state on a pipeline
@@ -53,7 +60,8 @@ with_render_pass(pass, |rp| {
 
 Pass, framebuffer and pipeline descriptions are complete for v0.1. Backends consume them in
 `tpt-prism-gpu`, where Vulkan and DX12 render triangles, textured cubes and, through
-`tpt-nova`, lit cubes with a shadow map and sprites on Windows.
+`tpt-nova`, lit cubes with a shadow map and sprites on Windows. Stencil reference and
+stencil state are Vulkan-only so far; DX12 reports them as unsupported.
 
 
 ## Licence
