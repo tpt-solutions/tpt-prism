@@ -607,9 +607,13 @@ pub(crate) fn record_commands(
                     .cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, value)
             },
             Command::Draw {
+                first_vertex,
                 vertices,
                 instances,
-            } => unsafe { d.device.cmd_draw(cb, vertices, instances, 0, 0) },
+            } => unsafe {
+                d.device
+                    .cmd_draw(cb, vertices, instances, first_vertex, 0)
+            },
             Command::DrawIndexed { indices, instances } => unsafe {
                 d.device.cmd_draw_indexed(cb, indices, instances, 0, 0, 0)
             },

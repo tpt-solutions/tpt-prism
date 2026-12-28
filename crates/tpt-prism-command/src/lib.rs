@@ -29,6 +29,8 @@ pub enum IndexType {
 pub enum ImageUsage {
     /// Written as a depth attachment by a render pass. Requires a depth format.
     DepthTarget,
+    /// Written as a colour attachment by a render pass.
+    ColorTarget,
     /// Read by shaders through a bind group.
     ShaderRead,
 }
@@ -101,6 +103,8 @@ pub enum Command {
     },
     /// Non-indexed draw.
     Draw {
+        /// Index of the first vertex.
+        first_vertex: u32,
         /// Vertex count.
         vertices: u32,
         /// Instance count.
@@ -276,8 +280,18 @@ impl<'b> CommandEncoder<'b, InRenderPass> {
 
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         self.record(Command::Draw {
+            first_vertex: 0,
             vertices,
             instances,
+        });
+    }
+
+    /// Records a non-indexed draw of `vertices` vertices starting at `first_vertex`, one instance.
+    pub fn draw_range(&mut self, first_vertex: u32, vertices: u32) {
+        self.record(Command::Draw {
+            first_vertex,
+            vertices,
+            instances: 1,
         });
     }
 
@@ -366,6 +380,7 @@ mod tests {
                         pipeline: pipeline.id(),
                     },
                     Command::Draw {
+                        first_vertex: 0,
                         vertices: 3,
                         instances: 1,
                     },
@@ -456,6 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn draw_range_records_its_first_vertex() {
+        with_render_pass(RenderPassDesc::default(), |rp| {
+            let fb = rp.create_framebuffer(Vec::new()).unwrap();
+            let mut pass = CommandEncoder::new().begin_render_pass(&rp, &fb);
+            pass.draw_range(6, 3);
+            let buffer = pass.end().finish();
+            assert_eq!(
+                buffer.commands()[1],
+                Command::Draw {
+                    first_vertex: 6,
+                    vertices: 3,
+                    instances: 1,
+                }
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn compute_pass_round_trips_to_idle() {
         let encoder = CommandEncoder::new().begin_compute_pass().end();
         let buffer = encoder.finish();
@@ -528,6 +562,7 @@ mod verification {
             kani::assert(
                 commands[1]
                     == Command::Draw {
+                        first_vertex: 0,
                         vertices,
                         instances,
                     },

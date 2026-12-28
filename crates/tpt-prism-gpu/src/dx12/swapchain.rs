@@ -365,6 +365,7 @@ impl Dx12Swapchain {
                     let target = match usage {
                         ImageUsage::DepthTarget => D3D12_RESOURCE_STATE_DEPTH_WRITE,
                         ImageUsage::ShaderRead => D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ImageUsage::ColorTarget => D3D12_RESOURCE_STATE_RENDER_TARGET,
                     };
                     let before = tex.state.get();
                     if before != target {
@@ -477,11 +478,12 @@ impl Dx12Swapchain {
                     return Err(GpuError::Unsupported("texture copy on DX12"));
                 }
                 Command::Draw {
+                    first_vertex,
                     vertices,
                     instances,
                 } => {
                     // SAFETY: recording.
-                    unsafe { list.DrawInstanced(vertices, instances, 0, 0) };
+                    unsafe { list.DrawInstanced(vertices, instances, first_vertex, 0) };
                 }
                 Command::DrawIndexed { indices, instances } => {
                     // SAFETY: recording.

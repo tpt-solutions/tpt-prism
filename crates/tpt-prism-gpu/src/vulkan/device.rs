@@ -842,6 +842,7 @@ impl Device {
             .ok_or(GpuError::NotRegistered { kind: "texture" })?;
         let new_layout = match usage {
             ImageUsage::DepthTarget => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            ImageUsage::ColorTarget => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             ImageUsage::ShaderRead => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         };
         if entry.layout == new_layout {
