@@ -878,6 +878,130 @@ impl Device {
         Ok(())
     }
 
+    /// Records a copy of the top-left `(width, height)` texels of mip 0, layer 0 from `src`
+    /// to `dst`. Both images must be colour images of the same format, at least that large.
+    /// Each image is moved to transfer layouts for the copy and then back to the layout it
+    /// had before, which is what the registry records afterwards.
+    pub(crate) fn record_image_copy(
+        &self,
+        cb: vk::CommandBuffer,
+        src: (u64, u64),
+        dst: (u64, u64),
+        (width, height): (u32, u32),
+    ) -> Result<(), GpuError> {
+        if src == dst {
+            return Err(GpuError::Binding("copy source and destination are the same texture"));
+        }
+        let mut reg = self.registry.borrow_mut();
+        let (src_entry, dst_entry) = {
+            let [Some(s), Some(d)] = reg.images.get_disjoint_mut([&src, &dst]) else {
+                return Err(GpuError::NotRegistered { kind: "texture" });
+            };
+            (s, d)
+        };
+        for entry in [&*src_entry, &*dst_entry] {
+            if entry.aspect != vk::ImageAspectFlags::COLOR {
+                return Err(GpuError::Unsupported("copy of a depth texture"));
+            }
+        }
+        if src_entry.desc.format != dst_entry.desc.format {
+            return Err(GpuError::Unsupported("copy between textures of different formats"));
+        }
+        for entry in [&*src_entry, &*dst_entry] {
+            if width > entry.desc.width || height > entry.desc.height {
+                return Err(GpuError::Binding("copy extent is larger than a texture"));
+            }
+        }
+        // An image that was never drawn to has no layout to return to, so it returns to the
+        // colour attachment layout, as in `copy_to_staging`.
+        let restore = |layout: vk::ImageLayout| {
+            if layout == vk::ImageLayout::UNDEFINED {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                layout
+            }
+        };
+        let (src_before, dst_before) = (src_entry.layout, dst_entry.layout);
+        let (src_after, dst_after) = (restore(src_before), restore(dst_before));
+        let all_memory = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+        let barrier = |image: vk::Image, aspect: vk::ImageAspectFlags, old, new| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(old)
+                .new_layout(new)
+                .src_access_mask(all_memory)
+                .dst_access_mask(all_memory)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+        let region = vk::ImageCopy::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .dst_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+        let (src_image, dst_image) = (src_entry.image, dst_entry.image);
+        let color = vk::ImageAspectFlags::COLOR;
+        // SAFETY: `cb` is recording; both images belong to this device and are in the
+        // layouts the barriers name; the region lies inside both images.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    barrier(src_image, color, src_before, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                    barrier(dst_image, color, dst_before, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                ],
+            );
+            self.device.cmd_copy_image(
+                cb,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            self.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    barrier(src_image, color, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src_after),
+                    barrier(dst_image, color, vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_after),
+                ],
+            );
+        }
+        src_entry.layout = src_after;
+        dst_entry.layout = dst_after;
+        Ok(())
+    }
+
     /// Uploads mip 0 of `texture` from `staging`, then leaves the texture ready for sampling.
     ///
     /// `staging` must already hold the texels row by row, tightly packed, for

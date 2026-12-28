@@ -43,6 +43,18 @@ pub enum Command {
         /// The usage the texture is moved to.
         usage: ImageUsage,
     },
+    /// Copies the top-left `width` x `height` texels of mip 0, layer 0 from `src` to `dst`.
+    /// Recorded outside a render pass.
+    CopyTexture {
+        /// Source texture memory.
+        src: Allocation,
+        /// Destination texture memory.
+        dst: Allocation,
+        /// Copied width in texels.
+        width: u32,
+        /// Copied height in texels.
+        height: u32,
+    },
     /// Starts a render pass on a framebuffer.
     BeginRenderPass {
         /// Render pass id.
@@ -173,6 +185,25 @@ impl<'b> CommandEncoder<'b, Idle> {
         self.record(Command::TransitionTexture {
             allocation: texture.allocation(),
             usage,
+        });
+        self
+    }
+
+    /// Copies the top-left `width` x `height` texels of mip 0, layer 0 from `src` to `dst`.
+    /// Both must be colour textures of the same format, each at least that large. Call
+    /// between render passes. Each texture keeps the layout it had before the copy.
+    pub fn copy_texture(
+        mut self,
+        src: &Texture,
+        dst: &Texture,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        self.record(Command::CopyTexture {
+            src: src.allocation(),
+            dst: dst.allocation(),
+            width,
+            height,
         });
         self
     }
@@ -396,6 +427,32 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[test]
+    fn copy_between_passes_is_recorded_with_its_extent() {
+        let mut arena = HostArena::new(1 << 20);
+        let desc = TextureDesc {
+            width: 4,
+            height: 4,
+            array_layers: 1,
+            mip_levels: 1,
+            format: Format::Rgba8Unorm,
+        };
+        let src = Texture::new(&mut arena, desc).unwrap();
+        let dst = Texture::new(&mut arena, desc).unwrap();
+        let buffer = CommandEncoder::new()
+            .copy_texture(&src, &dst, 3, 2)
+            .finish();
+        assert_eq!(
+            buffer.commands(),
+            &[Command::CopyTexture {
+                src: src.allocation(),
+                dst: dst.allocation(),
+                width: 3,
+                height: 2,
+            }]
+        );
     }
 
     #[test]

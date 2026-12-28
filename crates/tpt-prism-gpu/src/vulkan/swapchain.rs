@@ -530,6 +530,20 @@ pub(crate) fn record_commands(
                 d.record_image_usage(cb, (allocation.offset(), allocation.size()), usage)
                     .map_err(|_| SurfaceError::Backend("transition of an unregistered texture"))?;
             }
+            Command::CopyTexture {
+                src,
+                dst,
+                width,
+                height,
+            } => {
+                d.record_image_copy(
+                    cb,
+                    (src.offset(), src.size()),
+                    (dst.offset(), dst.size()),
+                    (width, height),
+                )
+                .map_err(|_| SurfaceError::Backend("copy of an unregistered or incompatible texture"))?;
+            }
             Command::BeginComputePass | Command::EndComputePass => {
                 return Err(SurfaceError::Backend("compute passes are not implemented"));
             }
