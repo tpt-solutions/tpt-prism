@@ -23,8 +23,8 @@ use tpt_prism_image::memory::{
 use tpt_prism_image::{Format, Texture, TextureDesc, TEXTURE_ALIGNMENT};
 use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingResource, BindingType};
 use tpt_prism_pipeline::{
-    AttachmentDesc, BlendState, CompareOp, CullMode, Framebuffer, FrontFace, GraphicsPipeline,
-    ColorWriteMask, LoadOp, RenderPass, RenderPassDesc, StencilFaceState, StencilOp, StoreOp,
+    AttachmentDesc, BlendState, ColorWriteMask, CompareOp, CullMode, Framebuffer, FrontFace,
+    GraphicsPipeline, LoadOp, RenderPass, RenderPassDesc, StencilFaceState, StencilOp, StoreOp,
     VertexFormat,
 };
 use tpt_prism_surface::WindowHandle;
@@ -46,7 +46,10 @@ fn allocate_block(
 ) -> Result<Rc<MemoryBlock>, GpuError> {
     let usable = |flags: vk::MemoryPropertyFlags| {
         (0..props.memory_type_count).find(|&i| {
-            type_bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags)
+            type_bits & (1 << i) != 0
+                && props.memory_types[i as usize]
+                    .property_flags
+                    .contains(flags)
         })
     };
     let memory_type = match usable(wanted) {
@@ -406,33 +409,37 @@ impl Device {
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
         // SAFETY: the handles were validated as non-zero by `tpt_prism_surface::Surface`,
         // and the caller guarantees they name live platform objects.
-        let surface = if let Some(window) = window { unsafe {
-            match window {
-                WindowHandle::Win32 { hwnd, hinstance } => {
-                    let loader = khr::win32_surface::Instance::new(&entry, &instance);
-                    let info = vk::Win32SurfaceCreateInfoKHR::default()
-                        .hinstance(hinstance as vk::HINSTANCE)
-                        .hwnd(hwnd as vk::HWND);
-                    loader.create_win32_surface(&info, None)
+        let surface = if let Some(window) = window {
+            unsafe {
+                match window {
+                    WindowHandle::Win32 { hwnd, hinstance } => {
+                        let loader = khr::win32_surface::Instance::new(&entry, &instance);
+                        let info = vk::Win32SurfaceCreateInfoKHR::default()
+                            .hinstance(hinstance as vk::HINSTANCE)
+                            .hwnd(hwnd as vk::HWND);
+                        loader.create_win32_surface(&info, None)
+                    }
+                    WindowHandle::Xlib { window, display } => {
+                        let loader = khr::xlib_surface::Instance::new(&entry, &instance);
+                        let info = vk::XlibSurfaceCreateInfoKHR::default()
+                            .dpy(display as *mut vk::Display)
+                            .window(window as vk::Window);
+                        loader.create_xlib_surface(&info, None)
+                    }
+                    WindowHandle::Wayland { surface, display } => {
+                        let loader = khr::wayland_surface::Instance::new(&entry, &instance);
+                        let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                            .display(display as *mut vk::wl_display)
+                            .surface(surface as *mut vk::wl_surface);
+                        loader.create_wayland_surface(&info, None)
+                    }
+                    WindowHandle::AppKit { .. } => unreachable!("rejected above"),
                 }
-                WindowHandle::Xlib { window, display } => {
-                    let loader = khr::xlib_surface::Instance::new(&entry, &instance);
-                    let info = vk::XlibSurfaceCreateInfoKHR::default()
-                        .dpy(display as *mut vk::Display)
-                        .window(window as vk::Window);
-                    loader.create_xlib_surface(&info, None)
-                }
-                WindowHandle::Wayland { surface, display } => {
-                    let loader = khr::wayland_surface::Instance::new(&entry, &instance);
-                    let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                        .display(display as *mut vk::wl_display)
-                        .surface(surface as *mut vk::wl_surface);
-                    loader.create_wayland_surface(&info, None)
-                }
-                WindowHandle::AppKit { .. } => unreachable!("rejected above"),
             }
-        }
-        .map_err(native("vkCreate*SurfaceKHR"))? } else { vk::SurfaceKHR::null() };
+            .map_err(native("vkCreate*SurfaceKHR"))?
+        } else {
+            vk::SurfaceKHR::null()
+        };
 
         // SAFETY: the instance is valid for the lifetime of this call.
         let physicals = unsafe { instance.enumerate_physical_devices() }
@@ -448,7 +455,11 @@ impl Device {
                 // Headless devices have no surface to present to, so any graphics queue will do.
                 let present = surface == vk::SurfaceKHR::null()
                     || unsafe {
-                        surface_loader.get_physical_device_surface_support(pd, index as u32, surface)
+                        surface_loader.get_physical_device_surface_support(
+                            pd,
+                            index as u32,
+                            surface,
+                        )
                     }
                     .unwrap_or(false);
                 if graphics && present {
@@ -596,7 +607,12 @@ impl Device {
     /// Fails if the native call fails.
     pub fn register_render_pass(&self, pass: &RenderPass<'_>) -> Result<(), GpuError> {
         // Ids are content hashes, so a registered id is the same description again.
-        if self.registry.borrow().render_passes.contains_key(&pass.id()) {
+        if self
+            .registry
+            .borrow()
+            .render_passes
+            .contains_key(&pass.id())
+        {
             return Ok(());
         }
         let desc = pass.desc();
@@ -902,7 +918,9 @@ impl Device {
         (width, height): (u32, u32),
     ) -> Result<(), GpuError> {
         if src == dst {
-            return Err(GpuError::Binding("copy source and destination are the same texture"));
+            return Err(GpuError::Binding(
+                "copy source and destination are the same texture",
+            ));
         }
         let mut reg = self.registry.borrow_mut();
         // `src != dst` (checked above), so these are two distinct entries. Both are only read
@@ -917,7 +935,9 @@ impl Device {
             }
         }
         if src_entry.desc.format != dst_entry.desc.format {
-            return Err(GpuError::Unsupported("copy between textures of different formats"));
+            return Err(GpuError::Unsupported(
+                "copy between textures of different formats",
+            ));
         }
         for entry in [src_entry, dst_entry] {
             if width > entry.desc.width || height > entry.desc.height {
@@ -984,8 +1004,18 @@ impl Device {
                 &[],
                 &[],
                 &[
-                    barrier(src_image, color, src_before, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-                    barrier(dst_image, color, dst_before, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                    barrier(
+                        src_image,
+                        color,
+                        src_before,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    ),
+                    barrier(
+                        dst_image,
+                        color,
+                        dst_before,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
                 ],
             );
             self.device.cmd_copy_image(
@@ -1004,8 +1034,18 @@ impl Device {
                 &[],
                 &[],
                 &[
-                    barrier(src_image, color, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src_after),
-                    barrier(dst_image, color, vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_after),
+                    barrier(
+                        src_image,
+                        color,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        src_after,
+                    ),
+                    barrier(
+                        dst_image,
+                        color,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        dst_after,
+                    ),
                 ],
             );
         }
@@ -1201,14 +1241,7 @@ impl Device {
             // Round up: a buffer's memory requirement can exceed a tiny texture's texel count.
             .allocate(size.max(256).next_multiple_of(256), 256)
             .map_err(|_| GpuError::Binding("no room for the readback staging copy"))?;
-        let result = self.copy_to_staging(
-            key,
-            image,
-            (width, height),
-            old_layout,
-            staging,
-            size,
-        );
+        let result = self.copy_to_staging(key, image, (width, height), old_layout, staging, size);
         self.memory.ranges.borrow_mut().free(staging);
         result
     }
@@ -1240,9 +1273,10 @@ impl Device {
             ));
         }
         // SAFETY: the range was checked against the requirements and is exclusively owned.
-        if let Err(err) =
-            unsafe { self.device.bind_buffer_memory(buffer, self.memory.memory, staging.offset()) }
-        {
+        if let Err(err) = unsafe {
+            self.device
+                .bind_buffer_memory(buffer, self.memory.memory, staging.offset())
+        } {
             // SAFETY: `buffer` was created above and is not bound.
             unsafe { self.device.destroy_buffer(buffer, None) };
             return Err(native("vkBindBufferMemory")(err));
@@ -1362,8 +1396,7 @@ impl Device {
             .and_then(|()| record(cb))
             .and_then(|()| {
                 // SAFETY: recording was begun above.
-                unsafe { self.device.end_command_buffer(cb) }
-                    .map_err(native("vkEndCommandBuffer"))
+                unsafe { self.device.end_command_buffer(cb) }.map_err(native("vkEndCommandBuffer"))
             });
         if let Err(err) = recorded {
             // SAFETY: `cb` came from this pool and was never submitted.
@@ -1643,7 +1676,10 @@ impl Device {
         // destroyed exactly once, when the device drops.
         let set_layout = unsafe { self.device.create_descriptor_set_layout(&info, None) }
             .map_err(native("vkCreateDescriptorSetLayout"))?;
-        self.registry.borrow_mut().set_layouts.insert(key, set_layout);
+        self.registry
+            .borrow_mut()
+            .set_layouts
+            .insert(key, set_layout);
         Ok(set_layout)
     }
 
@@ -1749,7 +1785,9 @@ impl Device {
     pub fn reset_bindings(&self) -> Result<(), GpuError> {
         // SAFETY: the device and pool belong to this device; waiting makes the reset safe.
         unsafe {
-            self.device.device_wait_idle().map_err(native("vkDeviceWaitIdle"))?;
+            self.device
+                .device_wait_idle()
+                .map_err(native("vkDeviceWaitIdle"))?;
             self.device
                 .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
                 .map_err(native("vkResetDescriptorPool"))?;
@@ -1870,8 +1908,16 @@ fn attachment_description(
         .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(load)
         .store_op(store)
-        .stencil_load_op(if depth { load } else { vk::AttachmentLoadOp::DONT_CARE })
-        .stencil_store_op(if depth { store } else { vk::AttachmentStoreOp::DONT_CARE })
+        .stencil_load_op(if depth {
+            load
+        } else {
+            vk::AttachmentLoadOp::DONT_CARE
+        })
+        .stencil_store_op(if depth {
+            store
+        } else {
+            vk::AttachmentStoreOp::DONT_CARE
+        })
         .initial_layout(if attachment.load_op == LoadOp::Load {
             final_layout
         } else {

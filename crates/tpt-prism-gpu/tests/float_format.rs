@@ -10,9 +10,7 @@ use tpt_prism_command::CommandEncoder;
 use tpt_prism_gpu::vulkan::Device;
 use tpt_prism_gpu::GpuError;
 use tpt_prism_image::{Format, SubresourceRange, Texture, TextureDesc};
-use tpt_prism_pipeline::{
-    with_render_pass, AttachmentDesc, LoadOp, RenderPassDesc, StoreOp,
-};
+use tpt_prism_pipeline::{with_render_pass, AttachmentDesc, LoadOp, RenderPassDesc, StoreOp};
 
 const SIZE: u32 = 8;
 const CLEAR: [f32; 4] = [0.25, 0.5, 0.75, 1.0];

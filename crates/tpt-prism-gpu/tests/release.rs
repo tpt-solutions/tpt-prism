@@ -7,14 +7,16 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+use std::rc::Rc;
 use tpt_prism_command::CommandEncoder;
 use tpt_prism_gpu::vulkan::Device;
 use tpt_prism_gpu::GpuError;
 use tpt_prism_image::memory::StorageBuffer;
 use tpt_prism_image::{Format, SubresourceRange, Texture, TextureDesc};
-use tpt_prism_pipeline::bindings::{BindGroup, BindGroupLayout, BindingEntry, BindingResource, BindingType};
+use tpt_prism_pipeline::bindings::{
+    BindGroup, BindGroupLayout, BindingEntry, BindingResource, BindingType,
+};
 use tpt_prism_pipeline::{with_render_pass, AttachmentDesc, LoadOp, RenderPassDesc, StoreOp};
-use std::rc::Rc;
 
 const SIZE: u32 = 8;
 
@@ -90,7 +92,11 @@ fn reallocated_texture_shows_its_new_contents() {
 
     // The same size lands on the same range, so the registry key matches the old entry.
     let second = Texture::new(&mut memory, desc).expect("second");
-    assert_eq!(first_range, second.allocation(), "test needs a reused range");
+    assert_eq!(
+        first_range,
+        second.allocation(),
+        "test needs a reused range"
+    );
     device.register_texture(&second).expect("register second");
     let green = clear_to(&device, &second, [0.0, 1.0, 0.0, 1.0]);
     assert_eq!(&green[..4], &[0, 255, 0, 255], "stale image was reused");

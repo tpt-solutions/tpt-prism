@@ -7,6 +7,7 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+use std::rc::Rc;
 use tpt_prism_command::CommandEncoder;
 use tpt_prism_gpu::shaders::{TRIANGLE_FRAGMENT, TRIANGLE_VERTEX};
 use tpt_prism_gpu::vulkan::Device;
@@ -18,7 +19,6 @@ use tpt_prism_pipeline::{
     GraphicsPipelineDesc, LoadOp, RasterizationState, RenderPassDesc, Scissor, StoreOp,
     VertexAttribute, VertexBinding, VertexFormat, VertexInputState, Viewport,
 };
-use std::rc::Rc;
 
 const SIZE: u32 = 64;
 
@@ -136,7 +136,9 @@ fn fixture() -> Option<Fixture> {
     let vertices = StorageBuffer::new(&mut memory, bytes.len().next_multiple_of(256) as u64, 256)
         .expect("vertex buffer");
     upload(&mut memory, &vertices, 0, &bytes).expect("upload");
-    device.register_buffer(&vertices).expect("register vertices");
+    device
+        .register_buffer(&vertices)
+        .expect("register vertices");
     Some(Fixture {
         device,
         a,
@@ -184,7 +186,10 @@ fn render(fx: &Fixture, target: &Texture, load: LoadOp, draw: bool) -> Vec<u8> {
 fn copy_reads_back_the_same_texels_as_its_source() {
     let Some(fx) = fixture() else { return };
     let source = render(&fx, &fx.a, LoadOp::Clear, true);
-    assert!(source.iter().any(|&b| b != 0), "source should contain the triangle");
+    assert!(
+        source.iter().any(|&b| b != 0),
+        "source should contain the triangle"
+    );
 
     let copy = CommandEncoder::new()
         .copy_texture(&fx.a, &fx.b, SIZE, SIZE)

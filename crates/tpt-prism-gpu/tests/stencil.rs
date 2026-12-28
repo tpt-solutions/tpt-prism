@@ -8,6 +8,7 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+use std::rc::Rc;
 use tpt_prism_command::CommandEncoder;
 use tpt_prism_gpu::shaders::{TRIANGLE_FRAGMENT, TRIANGLE_VERTEX};
 use tpt_prism_gpu::vulkan::Device;
@@ -20,7 +21,6 @@ use tpt_prism_pipeline::{
     StencilFaceState, StencilOp, StencilState, StoreOp, VertexAttribute, VertexBinding,
     VertexFormat, VertexInputState, Viewport,
 };
-use std::rc::Rc;
 
 const SIZE: u32 = 64;
 
@@ -188,7 +188,9 @@ fn fixture() -> Option<Fixture> {
     let vertices = StorageBuffer::new(&mut memory, bytes.len().next_multiple_of(256) as u64, 256)
         .expect("vertex buffer");
     upload(&mut memory, &vertices, 0, &bytes).expect("upload");
-    device.register_buffer(&vertices).expect("register vertices");
+    device
+        .register_buffer(&vertices)
+        .expect("register vertices");
     Some(Fixture {
         device,
         colour,
@@ -258,7 +260,10 @@ fn assert_centre_drawn(pixels: &[u8], what: &str) {
 
 /// No pixel passed the stencil test: every texel is still transparent.
 fn assert_nothing_drawn(pixels: &[u8], what: &str) {
-    assert!(pixels.iter().all(|&b| b == 0), "{what}: nothing should be drawn");
+    assert!(
+        pixels.iter().all(|&b| b == 0),
+        "{what}: nothing should be drawn"
+    );
 }
 
 #[test]

@@ -542,7 +542,9 @@ pub(crate) fn record_commands(
                     (dst.offset(), dst.size()),
                     (width, height),
                 )
-                .map_err(|_| SurfaceError::Backend("copy of an unregistered or incompatible texture"))?;
+                .map_err(|_| {
+                    SurfaceError::Backend("copy of an unregistered or incompatible texture")
+                })?;
             }
             Command::BeginComputePass | Command::EndComputePass => {
                 return Err(SurfaceError::Backend("compute passes are not implemented"));
@@ -559,11 +561,8 @@ pub(crate) fn record_commands(
                 pipeline_layout = layout;
                 // SAFETY: recording; the pipeline belongs to this device.
                 unsafe {
-                    d.device.cmd_bind_pipeline(
-                        cb,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        native_pipeline,
-                    )
+                    d.device
+                        .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, native_pipeline)
                 };
             }
             Command::BindVertexBuffer { slot, allocation } => {
@@ -610,10 +609,7 @@ pub(crate) fn record_commands(
                 first_vertex,
                 vertices,
                 instances,
-            } => unsafe {
-                d.device
-                    .cmd_draw(cb, vertices, instances, first_vertex, 0)
-            },
+            } => unsafe { d.device.cmd_draw(cb, vertices, instances, first_vertex, 0) },
             Command::DrawIndexed { indices, instances } => unsafe {
                 d.device.cmd_draw_indexed(cb, indices, instances, 0, 0, 0)
             },

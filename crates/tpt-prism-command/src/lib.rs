@@ -196,13 +196,7 @@ impl<'b> CommandEncoder<'b, Idle> {
     /// Copies the top-left `width` x `height` texels of mip 0, layer 0 from `src` to `dst`.
     /// Both must be colour textures of the same format, each at least that large. Call
     /// between render passes. Each texture keeps the layout it had before the copy.
-    pub fn copy_texture(
-        mut self,
-        src: &Texture,
-        dst: &Texture,
-        width: u32,
-        height: u32,
-    ) -> Self {
+    pub fn copy_texture(mut self, src: &Texture, dst: &Texture, width: u32, height: u32) -> Self {
         self.record(Command::CopyTexture {
             src: src.allocation(),
             dst: dst.allocation(),
